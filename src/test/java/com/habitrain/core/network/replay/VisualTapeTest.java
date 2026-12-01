@@ -39,7 +39,26 @@ class VisualTapeTest {
         byte[] camera=new VisualFrames.Camera(Double.NaN,0,0,0,0,90,true,false).encode();
         assertFalse(VisualFrames.valid(camera,new byte[0]));
         assertFalse(VisualFrames.valid(new byte[0],new byte[]{1,2,3}));
+        byte[] goodCamera=new VisualFrames.Camera(1,2,3,45,0,70,false,false).encode();
+        assertTrue(VisualFrames.validCamera(goodCamera));
+        assertFalse(VisualFrames.validHud(new byte[]{1,2,3}));
         byte[] invalid={0,2,0,1,0,3,0,0,0};
         assertThrows(IOException.class,()->VisualTape.applyDifference(new byte[0],new DataInputStream(new ByteArrayInputStream(invalid))));
+    }
+    @Test void streamCapAppendsEndViewSoPlaybackFallsBackInsteadOfFreezing() throws IOException {
+        var tape = new VisualTape.Builder();
+        var player = UUID.randomUUID();
+        byte[] camera = new VisualFrames.Camera(1, 64, 2, 0, 0, 70, false, false).encode();
+        tape.append(player, 10, VisualTape.CAMERA, camera);
+        byte[] chunk = new byte[VisualTape.MAX_EVENT];
+        int tick = 11;
+        while (tape.writable(player)) {
+            tape.append(player, tick++, VisualTape.PARTICLES, chunk);
+        }
+        assertTrue(tape.limited());
+        var events = VisualTape.decode(tape.compress(Set.of(player)).get(player));
+        assertFalse(events.isEmpty());
+        assertEquals(VisualTape.END_VIEW, events.getLast().kind(),
+                "Capped player visual stream must terminate with END_VIEW");
     }
 }

@@ -138,6 +138,7 @@ public final class ReplayBoardRenderer {
     public static void onResourceReload() {
         ReplayTrayPainter.invalidateSprites();
         TRAY_MESHES.clear();
+        ReplaySkinLayers.clear();
         ReplayVideoCanvas.invalidate();
         ReplayDioramaMesh.reset();
         SETTLED_HISTORY.clear();
@@ -155,6 +156,7 @@ public final class ReplayBoardRenderer {
         animOriginLevel = null;
         ReplayDioramaMesh.reset();
         ReplayHeadSkins.clear();
+        ReplaySkinLayers.clear();
         ReplayBoardLocalState.reset();
         ReplayBoardButtons.reset();
         BOARD_STATES.clear();

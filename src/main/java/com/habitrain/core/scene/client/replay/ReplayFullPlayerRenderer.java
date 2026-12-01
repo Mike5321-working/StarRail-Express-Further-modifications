@@ -274,6 +274,12 @@ public final class ReplayFullPlayerRenderer {
     public static void renderCharacter(PoseStack stack, MultiBufferSource buffers, PoseSpec spec,
                                        float modelScale, float yawOffset, double animSec,
                                        int tintArgb, int light, float headBoost, boolean godView) {
+        renderCharacter(stack, buffers, spec, modelScale, yawOffset, animSec, tintArgb, light, headBoost, godView, false);
+    }
+
+    static void renderCharacter(PoseStack stack, MultiBufferSource buffers, PoseSpec spec,
+                                float modelScale, float yawOffset, double animSec, int tintArgb, int light,
+                                float headBoost, boolean godView, boolean raisedSkinLayers) {
         int baseAlpha = (tintArgb >>> 24) & 0xFF;
         if (baseAlpha <= 4) return;
         if (spec.invisible() && !godView) return;
@@ -347,7 +353,13 @@ public final class ReplayFullPlayerRenderer {
         poseModel(model, spec, mainStack, offStack, animSec, headBoost);
 
         VertexConsumer vc = buffers.getBuffer(RenderType.entityTranslucent(skin.texture()));
-        model.renderToBuffer(stack, vc, light, overlay, effectiveTint);
+        if (raisedSkinLayers) {
+            int color = effectiveTint;
+            ReplaySkinLayers.render(model, skin.texture(), slim, stack, vc, light, overlay, color,
+                    () -> model.renderToBuffer(stack, vc, light, overlay, color));
+        } else {
+            model.renderToBuffer(stack, vc, light, overlay, effectiveTint);
+        }
 
         // Cape rendering (if player has a cape and is alive/upright)
         ResourceLocation cape = skin.capeTexture();

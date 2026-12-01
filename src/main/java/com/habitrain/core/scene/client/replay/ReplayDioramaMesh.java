@@ -88,6 +88,13 @@ final class ReplayDioramaMesh {
         if (slot != null) slot.failedKey = null;
     }
 
+    /** Refreshes LRU/idle timestamp without triggering a build so long native exports keep their diorama mesh alive. */
+    static void touch(@Nullable String fingerprint) {
+        if (fingerprint == null || fingerprint.isEmpty()) return;
+        Slot slot = slots.get(fingerprint);
+        if (slot != null) slot.lastUse = System.nanoTime();
+    }
+
     private static long totalSlotBytes() {
         long total = 0L;
         for (Slot slot : slots.values()) {
@@ -497,12 +504,12 @@ final class ReplayDioramaMesh {
          */
         void render(Minecraft mc, Matrix4f modelToCamera, MultiBufferSource buffers,
                     double matchTick, int roofCutLayer, @Nullable ReplayFanCutaway fanCutaway, int packedLight) {
-            render(mc, modelToCamera, buffers, matchTick, roofCutLayer, fanCutaway, packedLight, null);
+            render(mc, modelToCamera, buffers, matchTick, roofCutLayer, fanCutaway, packedLight, null, 0);
         }
 
         void render(Minecraft mc, Matrix4f modelToCamera, MultiBufferSource buffers, double matchTick,
                     int roofCutLayer, @Nullable ReplayFanCutaway fanCutaway, int packedLight,
-                    @Nullable ReplayPovTerrain terrain) {
+                    @Nullable ReplayPovTerrain terrain, int minBlockLight) {
             if (sortedDeltas.isEmpty() || mc == null) return;
             touch();
             Map<Long, ResolvedBlock> active = resolveAt(matchTick);
@@ -533,7 +540,7 @@ final class ReplayDioramaMesh {
                             if (door != null) replayDoors.put(entry.getKey(), door);
                         }
                         if (door != null && ReplayPovTerrain.renderDoor(mc, door, stack, buffers,
-                                terrain.doorLight(position, fallbackLight))) {
+                                ReplayBlackout.withBlockLightFloor(terrain.doorLight(position, fallbackLight), minBlockLight))) {
                             stack.popPose();
                             continue;
                         }
@@ -544,7 +551,8 @@ final class ReplayDioramaMesh {
                 if (isSreOpenDoor(state)) {
                     applyOpenDoorSwing(stack, state);
                 }
-                dispatcher.renderSingleBlock(state, stack, buffers, light, OverlayTexture.NO_OVERLAY);
+                dispatcher.renderSingleBlock(state, stack, buffers, ReplayBlackout.withBlockLightFloor(light, minBlockLight),
+                        OverlayTexture.NO_OVERLAY);
                 stack.popPose();
             }
         }

@@ -74,7 +74,7 @@ final class MatchVisualRecorder {
     }
     void body(ServerPlayer player, int tick) {
         UUID id = player.getUUID();
-        if (!tape.writable(id)) { tape.markLimited(); return; }
+        if (!tape.writable(id)) { tape.closeLimited(id, tick); return; }
         if (tick%2 == 0 && (player.isSpectator() || !contributors.contains(id) || !lastFrames.containsKey(id))) {
             var camera = player.getCamera(); var eye = camera.getEyePosition();
             var sample = new VisualFrames.Camera(eye.x,eye.y,eye.z,camera.getYRot(),camera.getXRot(),70,player.isSpectator(),false).encode();
@@ -145,15 +145,14 @@ final class MatchVisualRecorder {
     void frame(ServerPlayer player, int tick, VisualPackets.Frame frame) {
         var id = player.getUUID();
         if (!round.equals(frame.round()) || !contributors.contains(id)) return;
-        if (!tape.writable(id)) { tape.markLimited(); return; }
+        if (!tape.writable(id)) { tape.closeLimited(id, tick); return; }
         if (frame.camera().length == 0 && frame.hud().length == 0 && frame.outlines().length == 0) {
             if (lastFrames.remove(id) != null) tape.append(id,tick,END_VIEW,new byte[0]);
             return;
         }
         if (Objects.equals(lastFrames.put(id, tick), tick)) return;
-        if (!VisualFrames.valid(frame.camera(), frame.hud())) return;
-        if (frame.camera().length > 0) tape.append(id, tick, CAMERA, frame.camera());
-        if (frame.hud().length > 0) tape.append(id, tick, HUD, frame.hud());
+        if (frame.camera().length > 0 && VisualFrames.validCamera(frame.camera())) tape.append(id, tick, CAMERA, frame.camera());
+        if (frame.hud().length > 0 && VisualFrames.validHud(frame.hud())) tape.append(id, tick, HUD, frame.hud());
         if (frame.outlines().length >= 2 && frame.outlines().length == 2 + 20 * ((frame.outlines()[0]&255)*256+(frame.outlines()[1]&255))) tape.append(id,tick,OUTLINES,frame.outlines());
     }
     void initial(LevelChunk chunk, int section, int tick) {
@@ -196,7 +195,7 @@ final class MatchVisualRecorder {
     }
 
     void appendRecipient(UUID recipient, int tick, int kind, Packet<?> packet, Supplier<byte[]> encode) {
-        if (!tape.writable(recipient)) { tape.markLimited(); return; }
+        if (!tape.writable(recipient)) { tape.closeLimited(recipient, tick); return; }
         if (lastRecipientPacket != packet || lastRecipientTick != tick) {
             lastRecipientBytes = encode.get();
             lastRecipientPacket = packet;

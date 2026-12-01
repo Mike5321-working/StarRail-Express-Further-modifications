@@ -25,9 +25,13 @@ public final class VisualTape {
     }
 
     public static final class Builder {
+        private static final int LIMIT_EVENTS = 400_000;
+        private static final int END_VIEW_BYTES = 7;
+        private static final int END_VIEW_RESERVE_ROUND = 128 * END_VIEW_BYTES;
         private final Map<UUID, ByteArrayOutputStream> streams = new HashMap<>();
         private int size;
         private final Map<UUID, Integer> counts = new HashMap<>();
+        private final Map<UUID, Integer> lastTicks = new HashMap<>();
         private final Map<UUID, byte[]> lastHud = new HashMap<>();
         private final Map<UUID, Integer> hudKey = new HashMap<>();
         private final Set<UUID> full = new HashSet<>();
@@ -35,7 +39,21 @@ public final class VisualTape {
         public int size() { return size; }
         public boolean limited() { return limited; }
         public void markLimited() { limited=true; }
-        public boolean writable(UUID subject) { return !full.contains(subject) && size<MAX_ROUND; }
+        public boolean writable(UUID subject) { return !full.contains(subject) && size < MAX_ROUND - END_VIEW_RESERVE_ROUND; }
+        public void closeLimited(UUID subject, int tick) {
+            limited = true;
+            if (subject == null || full.contains(subject)) return;
+            full.add(subject);
+            if (WORLD.equals(subject)) return;
+            var stream = streams.get(subject);
+            if (stream == null || stream.size() == 0) return;
+            if (counts.getOrDefault(subject, 0) >= LIMIT_EVENTS
+                    || stream.size() + END_VIEW_BYTES > MAX_STREAM
+                    || size + END_VIEW_BYTES > MAX_ROUND) return;
+            int safeTick = Math.max(Math.max(0, tick), lastTicks.getOrDefault(subject, 0));
+            lastHud.remove(subject);
+            writeRecord(subject, stream, safeTick, END_VIEW, new byte[0]);
+        }
         public void append(UUID subject, int tick, int kind, byte[] payload) {
             if (full.contains(subject)) return;
             if (kind == HUD && lastHud.containsKey(subject) && tick-hudKey.getOrDefault(subject,0) < 100) {
@@ -43,17 +61,32 @@ public final class VisualTape {
                 if (diff.length < payload.length) { append(subject,tick,HUD_DIFF,diff); lastHud.put(subject,payload); return; }
             }
             if (kind == END_VIEW) lastHud.remove(subject);
-            int length = 7 + payload.length;
+            int length = END_VIEW_BYTES + payload.length;
             if (tick < 0 || payload.length > MAX_EVENT || (!streams.containsKey(subject) && streams.size() >= 129)) { limited = true; return; }
-            if (size + length > MAX_ROUND || counts.getOrDefault(subject,0) >= 400000) { limited = true; full.add(subject); return; }
+            boolean reserveEndView = !WORLD.equals(subject) && kind != END_VIEW;
+            int roundLimit = kind == END_VIEW ? MAX_ROUND : MAX_ROUND - END_VIEW_RESERVE_ROUND;
+            int eventLimit = reserveEndView ? LIMIT_EVENTS - 1 : LIMIT_EVENTS;
+            if (size + length > roundLimit || counts.getOrDefault(subject, 0) >= eventLimit) {
+                closeLimited(subject, tick);
+                return;
+            }
             var stream = streams.computeIfAbsent(subject, ignored -> new ByteArrayOutputStream());
-            if (stream.size() + length > MAX_STREAM) { limited = true; full.add(subject); return; }
+            int streamLimit = reserveEndView ? MAX_STREAM - END_VIEW_BYTES : MAX_STREAM;
+            if (stream.size() + length > streamLimit) {
+                closeLimited(subject, tick);
+                return;
+            }
+            int safeTick = Math.max(tick, lastTicks.getOrDefault(subject, 0));
+            writeRecord(subject, stream, safeTick, kind, payload);
+            if (kind == HUD) { lastHud.put(subject, payload); hudKey.put(subject, safeTick); }
+        }
+        private void writeRecord(UUID subject, ByteArrayOutputStream stream, int tick, int kind, byte[] payload) {
             try {
                 var out = new DataOutputStream(stream);
                 out.writeInt(tick); out.writeByte(kind); out.writeShort(payload.length); out.write(payload);
-                size += length;
-                counts.merge(subject,1,Integer::sum);
-                if (kind == HUD) { lastHud.put(subject,payload); hudKey.put(subject,tick); }
+                size += END_VIEW_BYTES + payload.length;
+                counts.merge(subject, 1, Integer::sum);
+                lastTicks.put(subject, tick);
             } catch (IOException impossible) { throw new UncheckedIOException(impossible); }
         }
         public Map<UUID, byte[]> compress() throws IOException {

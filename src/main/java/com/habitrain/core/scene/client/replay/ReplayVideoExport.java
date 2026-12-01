@@ -97,10 +97,22 @@ final class ReplayVideoExport {
         return backend == ReplayExportBackend.NATIVE && !nativeFallback && running() && !finalizing();
     }
 
-    private boolean nativeAction() {
-        if (backend != ReplayExportBackend.NATIVE || nativeFallback || film == null || encoder == null || submitted >= encoder.frames) return false;
+    static boolean isNativeAction(ReplayExportBackend backend, boolean nativeFallback,
+                                  @Nullable ReplayCinemaDirector.DirectedFilm film, int submitted, int totalFrames) {
+        if (backend != ReplayExportBackend.NATIVE || nativeFallback || film == null || submitted >= totalFrames) return false;
         var sample = film.sample(submitted / (double) FPS);
-        return sample.baseSample().act() == ReplayVideoScript.Act.ACTION && sample.camera() == ReplayCinemaDirector.CameraDirective.POV_FIRST_PERSON;
+        return sample.baseSample().act() == ReplayVideoScript.Act.ACTION
+                && sample.camera() == ReplayCinemaDirector.CameraDirective.POV_FIRST_PERSON
+                && (sample.segment() == null || sample.segment().kind() != ReplayCinemaDirector.SegmentKind.TRANSITION_CUT);
+    }
+
+    private boolean nativeAction() {
+        return encoder != null && isNativeAction(backend, nativeFallback, film, submitted, encoder.frames);
+    }
+
+    private boolean isActionAct() {
+        return film != null && encoder != null && submitted < encoder.frames
+                && film.sample(submitted / (double) FPS).baseSample().act() == ReplayVideoScript.Act.ACTION;
     }
 
     void drawWindow(Minecraft client, java.util.function.Consumer<net.minecraft.client.DeltaTracker> drawWorld) {
@@ -354,6 +366,31 @@ final class ReplayVideoExport {
                 failureStatus = "mesh_failed";
                 throw new IOException("Replay map asset unavailable");
             }
+            touchExportMeshes(rawAsset);
+            if (encoder != null && pendingPbo >= 0) {
+                VideoFrame ready = encoder.pool.poll();
+                if (ready == null) return; // The encoder can never build an unbounded backlog.
+                try {
+                    drainPbo(pbos[pendingPbo], ready);
+                } catch (IOException | RuntimeException failure) {
+                    disablePbos(failure);
+                    // The export framebuffer still holds this frame, even if its PBO was corrupted.
+                    readPixels(0, ready);
+                }
+                ready.aberration = pendingAberration;
+                pendingPbo = -1;
+                if (!encoder.pending.offer(ready)) throw new IllegalStateException("Video frame queue full");
+                captured++;
+                if (captured >= encoder.frames) {
+                    releaseRenderResources();
+                    return;
+                }
+            }
+            if (foregroundWorld != null && encoder != null && !isActionAct()) {
+                foregroundWorld.detach(client);
+                foregroundWorld = null;
+                foregroundFrameReady = false;
+            }
             SceneMeshSet mesh = null;
             boolean useNative = backend == ReplayExportBackend.NATIVE && !nativeFallback;
             if (!useNative || (encoder != null && !nativeAction() && submitted < encoder.frames)) {
@@ -426,26 +463,6 @@ final class ReplayVideoExport {
                 if (useNative) return;
             }
 
-            if (pendingPbo >= 0) {
-                VideoFrame ready = encoder.pool.poll();
-                if (ready == null) return; // The encoder can never build an unbounded backlog.
-                try {
-                    drainPbo(pbos[pendingPbo], ready);
-                } catch (IOException | RuntimeException failure) {
-                    disablePbos(failure);
-                    // The export framebuffer still holds this frame, even if its PBO was corrupted.
-                    readPixels(0, ready);
-                }
-                ready.aberration = pendingAberration;
-                pendingPbo = -1;
-                if (!encoder.pending.offer(ready)) throw new IllegalStateException("Video frame queue full");
-                captured++;
-                if (captured >= encoder.frames) {
-                    releaseRenderResources();
-                    return;
-                }
-            }
-
             if (submitted < encoder.frames) {
                 if (nativeAction() && !foregroundFrameReady) return;
                 ensurePbos();
@@ -480,6 +497,13 @@ final class ReplayVideoExport {
         }
     }
 
+    private void touchExportMeshes(SceneAssetCodec.AssetData rawAsset) {
+        ReplayDioramaMesh.touch(rawAsset.fingerprint);
+        if (staticExportAsset != null) ReplayDioramaMesh.touch(staticExportAsset.fingerprint);
+        if (reviewAsset != null) ReplayDioramaMesh.touch(reviewAsset.fingerprint);
+        if (dynamicWorld != null) dynamicWorld.touch();
+    }
+
     private @Nullable SceneMeshSet prepareMesh(ClientReplayBoard.View view, long stepNs) throws IOException {
         var rawAsset = view.asset();
         var activeAsset = staticExportAsset != null ? staticExportAsset : rawAsset;
@@ -490,6 +514,14 @@ final class ReplayVideoExport {
         int expectedSections = activeAsset == rawAsset ? view.totalSections() : activeAsset.sections.size();
         int presentSections = activeAsset == rawAsset ? view.presentSections() : expectedSections;
         ReplayDioramaMesh.update(activeAsset, presentSections, expectedSections);
+        var key = ReplayDioramaMesh.builtKey();
+        if ((key == null || key.present() != expectedSections || !ReplayDioramaMesh.matches(activeAsset))
+                && RenderSystem.isOnRenderThread()) {
+            // Foreground native exports skip renderLevel() outside Act.ACTION, so WorldRenderEvents
+            // stops firing; pump the scheduler here to keep diorama mesh builds running at frame rate.
+            com.habitrain.core.scene.client.SceneBuildScheduler.getInstance().pump();
+            key = ReplayDioramaMesh.builtKey();
+        }
         if (ReplayDioramaMesh.failed(new ReplayDioramaMesh.Key(activeAsset.fingerprint, expectedSections))) {
             if (activeAsset == reviewAsset) {
                 LOGGER.warn("Roof-cutaway review mesh failed for {}; falling back to full export mesh", roundId);
@@ -508,7 +540,6 @@ final class ReplayVideoExport {
             failureStatus = "mesh_failed";
             throw new IOException("Could not build the complete replay map");
         }
-        var key = ReplayDioramaMesh.builtKey();
         if (key == null || key.present() != expectedSections || !ReplayDioramaMesh.matches(activeAsset)) {
             meshWaitActiveNs += stepNs;
             if (meshWaitActiveNs >= PREPARE_LIMIT_NS) {

@@ -326,6 +326,128 @@ class ReplayVideoBugfixRegressionTest {
         }
     }
 
+    @Test
+    void recordedViewRecoversWhenClientCameraStopsUpdating() throws Exception {
+        var cam0 = new com.habitrain.core.network.replay.VisualFrames.Camera(10, 65, 10, 0f, 0f, 70f, false, false);
+        var serverCam = new com.habitrain.core.network.replay.VisualFrames.Camera(16, 65, 10, 90f, 5f, 70f, true, false);
+        var track = new com.habitrain.core.scene.replay.ReplayTrackSampler(List.of(
+                new LastMatchReplay.Sample(0, LastMatchReplay.Position.quantize(10, 64, 10), (byte) 0, LastMatchReplay.ALIVE),
+                new LastMatchReplay.Sample(20, LastMatchReplay.Position.quantize(10, 64, 10), (byte) 0, LastMatchReplay.ALIVE),
+                new LastMatchReplay.Sample(40, LastMatchReplay.Position.quantize(18, 64, 10), (byte) 64, LastMatchReplay.ALIVE)
+        ));
+
+        // 1. Stale client camera with moving player falls back to null (ReplayTrackSampler) instead of freezing.
+        var stalledOnly = new RecordedView(List.of(), List.of(
+                new com.habitrain.core.network.replay.VisualTape.Event(0, com.habitrain.core.network.replay.VisualTape.CAMERA, cam0.encode())
+        ));
+        assertNotNull(stalledOnly.camera(10.0, track), "Stationary player must keep recorded camera");
+        assertNull(stalledOnly.camera(35.0, track), "Stale client camera must fall back once player moves");
+
+        // 2. Stale client camera switches to fresher SERVER_CAMERA when available (e.g. spectator after death).
+        var withServerFallback = new RecordedView(List.of(), List.of(
+                new com.habitrain.core.network.replay.VisualTape.Event(0, com.habitrain.core.network.replay.VisualTape.CAMERA, cam0.encode()),
+                new com.habitrain.core.network.replay.VisualTape.Event(24, com.habitrain.core.network.replay.VisualTape.SERVER_CAMERA, serverCam.encode())
+        ));
+        var switched = withServerFallback.camera(26.0, track);
+        assertNotNull(switched);
+        assertEquals(16.0, switched.x(), 1e-6);
+        assertTrue(switched.spectator());
+    }
+
+    @Test
+    void nativeExportExcludesPersonalTransitionCutsAndClampsHandValues() {
+        UUID killer = UUID.randomUUID();
+        UUID victim1 = UUID.randomUUID();
+        UUID victim2 = UUID.randomUUID();
+        var p1 = LastMatchReplay.Position.quantize(5, 2, 5);
+        var p2 = LastMatchReplay.Position.quantize(8, 2, 5);
+        var kActor = new LastMatchReplay.Participant(killer, "Killer", "starrailexpress:killer", 0xFFFF4444,
+                "starrailexpress:killer", 0xFFFF4444, MatchWinFaction.KILLER, true, 60, 2, 100, 1,
+                List.of(new LastMatchReplay.Sample(0, p1, (byte) 0, LastMatchReplay.ALIVE),
+                        new LastMatchReplay.Sample(800, p2, (byte) 0, LastMatchReplay.ALIVE)));
+        var v1 = new LastMatchReplay.Participant(victim1, "V1", "starrailexpress:civilian", 0xFF44AAFF,
+                "starrailexpress:civilian", 0xFF44AAFF, MatchWinFaction.PASSENGER, false, 10, 0, 0, 0,
+                List.of(new LastMatchReplay.Sample(0, p2, (byte) 0, LastMatchReplay.ALIVE),
+                        new LastMatchReplay.Sample(120, p2, (byte) 0, (byte) 0)));
+        var v2 = new LastMatchReplay.Participant(victim2, "V2", "starrailexpress:civilian", 0xFF44AAFF,
+                "starrailexpress:civilian", 0xFF44AAFF, MatchWinFaction.PASSENGER, false, 40, 0, 0, 0,
+                List.of(new LastMatchReplay.Sample(0, p2, (byte) 0, LastMatchReplay.ALIVE),
+                        new LastMatchReplay.Sample(700, p2, (byte) 0, (byte) 0)));
+        var kill1 = new LastMatchReplay.Node(1, 120, LastMatchReplay.Kind.KILL, killer, victim1, p1, p2, "knife", 0);
+        var kill2 = new LastMatchReplay.Node(2, 700, LastMatchReplay.Kind.KILL, killer, victim2, p1, p2, "knife", 0);
+        var replay = new LastMatchReplay(UUID.randomUUID(), 0, 800, "Express", "murder", "",
+                MatchWinKind.KILLER, "", "", "", 0, new SceneBounds(0, 0, 0, 32, 16, 20), null,
+                List.of(kActor, v1, v2), List.of(kill1, kill2), List.of(), killer, 2, false);
+        var opts = ReplayExportContentOptions.builder(ReplayExportContentOptions.ExportMode.PERSONAL)
+                .focusPlayer(killer)
+                .personalView(ReplayExportContentOptions.PersonalView.TRUE_POV)
+                .personalPacing(ReplayExportContentOptions.PersonalPacing.HIGHLIGHTS_ONLY)
+                .includeTitle(false)
+                .includeVictoryMvp(false)
+                .build();
+        var film = ReplayCinemaDirector.direct(replay, ReplayVoiceData.EMPTY, opts);
+        int totalFrames = film.frames(ReplayVideoExport.FPS);
+        var cut = film.segments().stream()
+                .filter(s -> s.kind() == ReplayCinemaDirector.SegmentKind.TRANSITION_CUT)
+                .findFirst()
+                .orElseThrow();
+        var clip = film.segments().stream()
+                .filter(s -> s.kind() == ReplayCinemaDirector.SegmentKind.CRUISE)
+                .findFirst()
+                .orElseThrow();
+        int cutFrame = (int) Math.floor((cut.videoStart() + cut.duration() * 0.5) * ReplayVideoExport.FPS);
+        int clipFrame = (int) Math.floor((clip.videoStart() + clip.duration() * 0.5) * ReplayVideoExport.FPS);
+
+        assertFalse(ReplayVideoExport.isNativeAction(ReplayExportBackend.NATIVE, false, film, cutFrame, totalFrames),
+                "TRANSITION_CUT must fall through to overlay renderer instead of freezing native frames");
+        assertTrue(ReplayVideoExport.isNativeAction(ReplayExportBackend.NATIVE, false, film, clipFrame, totalFrames));
+
+        assertEquals(0f, ReplayVisualClient.unit(Float.NaN));
+        assertEquals(0f, ReplayVisualClient.unit(-0.5f));
+        assertEquals(1f, ReplayVisualClient.unit(1.4f));
+        assertEquals(0.4f, ReplayVisualClient.unit(0.4f), 1e-6f);
+    }
+
+    @Test
+    void shortModeFinalKillAndUnattributedKillAvoidFrozenRightSplitPov() {
+        UUID killer = UUID.randomUUID();
+        UUID victim = UUID.randomUUID();
+        var p1 = LastMatchReplay.Position.quantize(5, 2, 5);
+        var p2 = LastMatchReplay.Position.quantize(7, 2, 5);
+        var kActor = new LastMatchReplay.Participant(killer, "Killer", "starrailexpress:killer", 0xFFFF4444,
+                "starrailexpress:killer", 0xFFFF4444, MatchWinFaction.KILLER, true, 30, 1, 100, 1,
+                List.of(new LastMatchReplay.Sample(0, p1, (byte) 0, LastMatchReplay.ALIVE),
+                        new LastMatchReplay.Sample(400, p2, (byte) 0, LastMatchReplay.ALIVE)));
+        var vActor = new LastMatchReplay.Participant(victim, "Victim", "starrailexpress:civilian", 0xFF44AAFF,
+                "starrailexpress:civilian", 0xFF44AAFF, MatchWinFaction.PASSENGER, false, 20, 0, 0, 0,
+                List.of(new LastMatchReplay.Sample(0, p2, (byte) 0, LastMatchReplay.ALIVE),
+                        new LastMatchReplay.Sample(400, p2, (byte) 0, (byte) 0)));
+
+        // Final kill right at match end (tick == durationTicks): aftermath right POV must still roll instead of freezing.
+        var finalKill = new LastMatchReplay.Node(1, 400, LastMatchReplay.Kind.KILL, killer, victim, p1, p2, "knife", 0);
+        var finalReplay = new LastMatchReplay(UUID.randomUUID(), 0, 400, "Express", "murder", "",
+                MatchWinKind.KILLER, "", "", "", 0, new SceneBounds(0, 0, 0, 32, 16, 20), null,
+                List.of(kActor, vActor), List.of(finalKill), List.of(), killer, 1, false);
+        var finalFilm = ReplayCinemaDirector.direct(finalReplay, ReplayVoiceData.EMPTY,
+                ReplayExportContentOptions.defaultsFor(ReplayExportContentOptions.ExportMode.SHORT));
+        var aftermath = finalFilm.segments().stream()
+                .filter(s -> s.kind() == ReplayCinemaDirector.SegmentKind.AFTERMATH_SLOW && s.splitScreen())
+                .findFirst()
+                .orElseThrow();
+        assertTrue(aftermath.splitRightEndTick() - aftermath.splitRightStartTick() >= 10.0,
+                "Final kill split-screen aftermath must keep right POV moving instead of freezing at endTick");
+
+        // Unattributed kill (actor == null): must not open a frozen dead-victim split-screen POV.
+        var envKill = new LastMatchReplay.Node(1, 200, LastMatchReplay.Kind.KILL, null, victim, null, p2, "poison", 0);
+        var envReplay = new LastMatchReplay(UUID.randomUUID(), 0, 400, "Express", "murder", "",
+                MatchWinKind.KILLER, "", "", "", 0, new SceneBounds(0, 0, 0, 32, 16, 20), null,
+                List.of(kActor, vActor), List.of(envKill), List.of(), killer, 1, false);
+        var envFilm = ReplayCinemaDirector.direct(envReplay, ReplayVoiceData.EMPTY,
+                ReplayExportContentOptions.defaultsFor(ReplayExportContentOptions.ExportMode.SHORT));
+        assertFalse(envFilm.segments().stream().anyMatch(ReplayCinemaDirector.DirectedSegment::splitScreen),
+                "Unattributed kill must not split-screen onto a frozen dead victim");
+    }
+
     private static double luminance(int argb) {
         int r = (argb >> 16) & 0xFF;
         int g = (argb >> 8) & 0xFF;

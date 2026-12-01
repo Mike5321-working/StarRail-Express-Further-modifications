@@ -331,11 +331,14 @@ public final class ReplayPovSceneRenderer {
         try (var stateGuard = ClientRenderState.capture()) {
             RenderSystem.viewport(vpX, vpY, vpW, vpH);
             RenderSystem.enableScissor(vpX, vpY, vpW, vpH);
+            boolean firstPerson = camera.mode() == CameraMode.FIRST_PERSON;
             boolean blackout = opts.blackoutEffect() && model.blackoutAt(matchTick);
+            boolean softenedBlackout = blackout && firstPerson;
+            boolean deepBlackout = blackout && !firstPerson;
+            int minBlockLight = softenedBlackout ? ReplayBlackout.MIN_BLOCK_LIGHT : 0;
 
-            // Clear viewport background (Star-Night sky or deep blackout darkness)
-            RenderSystem.clearColor(blackout ? 0.012f : 0.025f, blackout ? 0.012f : 0.042f,
-                    blackout ? 0.024f : 0.095f, 1.0f);
+            RenderSystem.clearColor(deepBlackout ? 0.012f : 0.025f, deepBlackout ? 0.012f : 0.042f,
+                    deepBlackout ? 0.024f : 0.095f, 1.0f);
             RenderSystem.clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
 
             modelViewStack.set(view);
@@ -354,9 +357,9 @@ public final class ReplayPovSceneRenderer {
             Matrix4f sourceModel = new Matrix4f().translation(srcOffX, srcOffY, srcOffZ);
             Matrix4f sourceModelView = new Matrix4f(view).mul(sourceModel);
 
-            float dimR = blackout ? 0.30f : 1.0f;
-            float dimG = blackout ? 0.25f : 1.0f;
-            float dimB = blackout ? 0.36f : 1.0f;
+            float dimR = deepBlackout ? 0.30f : 1.0f;
+            float dimG = deepBlackout ? 0.25f : 1.0f;
+            float dimB = deepBlackout ? 0.36f : 1.0f;
 
             POV_FANS.clear();
             if (roofCutaway && subjectPose != null && subjectPose.visible()) {
@@ -366,7 +369,8 @@ public final class ReplayPovSceneRenderer {
 
             if (terrainMesh != null && !terrainMesh.isClosed() && !terrainMesh.isEmpty()) {
                 int minLight = povTerrain != null && povTerrain.hasRecordedLight() ? 0
-                        : (blackout ? LightTexture.pack(4, 3) : LightTexture.pack(11, 13));
+                        : (deepBlackout ? LightTexture.pack(4, 3) : LightTexture.pack(11, 13));
+                minLight = ReplayBlackout.withBlockLightFloor(minLight, minBlockLight);
                 try (var modelScope = SceneShaders.model(sourceModel, minLight);
                      var boundsScope = SceneShaders.bounds(-Float.MAX_VALUE, -Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE);
                      var clipScope = SceneShaders.clip(0, 0, 0, 1)) {
@@ -379,20 +383,20 @@ public final class ReplayPovSceneRenderer {
             }
 
             MultiBufferSource.BufferSource bufSource = buffers();
-            int worldLight = blackout ? LightTexture.pack(5, 4) : LightTexture.FULL_BRIGHT;
+            int worldLight = deepBlackout ? LightTexture.pack(5, 4) : LightTexture.FULL_BRIGHT;
 
             // Dynamic blocks (doors opened/closed/locked, broken walls) at matchTick
             if (dynamicWorld != null && dynamicWorld.hasDynamics()) {
                 RenderSystem.setShaderColor(dimR, dimG, dimB, 1.0f);
                 dynamicWorld.render(mc, sourceModel, bufSource, matchTick,
                         roofCutaway ? model.roofCutLayer : -1,
-                        POV_FANS.count() > 0 ? POV_FANS : null, worldLight, povTerrain);
+                        POV_FANS.count() > 0 ? POV_FANS : null, worldLight, povTerrain, minBlockLight);
                 bufSource.endBatch();
                 RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
             }
             if (povTerrain != null) {
                 RenderSystem.setShaderColor(dimR, dimG, dimB, 1.0f);
-                povTerrain.renderDoors(mc, sourceModel, bufSource, dynamicWorld, worldLight);
+                povTerrain.renderDoors(mc, sourceModel, bufSource, dynamicWorld, worldLight, minBlockLight);
                 bufSource.endBatch();
                 RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
             }
@@ -413,7 +417,7 @@ public final class ReplayPovSceneRenderer {
                 boolean isSubject = actor == subject;
                 if (!pose.visible()) continue;
 
-                if (isSubject && camera.mode() == CameraMode.FIRST_PERSON) {
+                if (isSubject && firstPerson) {
                     firstPersonSpec = ReplayFullPlayerRenderer.poseFrom(model, actor, pose, matchTick);
                     continue; // Do not clip self body inside first-person eye camera
                 }
@@ -427,7 +431,7 @@ public final class ReplayPovSceneRenderer {
                     }
                 }
 
-                float bright = highlight.brightnessFor(actor.p.id()) * (blackout ? 0.65f : 1.0f);
+                float bright = highlight.brightnessFor(actor.p.id()) * (deepBlackout ? 0.65f : 1.0f);
                 float actorScale = ReplayFullPlayerRenderer.WORLD_PLAYER_SCALE * highlight.scaleFor(actor.p.id());
                 float baseActorAlpha = (highlight.hasFocusSet() && !highlight.isFocused(actor.p.id())
                         ? opts.dimOtherActorsAlpha() : 1.0f) * selfFade;
@@ -447,7 +451,8 @@ public final class ReplayPovSceneRenderer {
                     int actorLight = povTerrain == null ? worldLight : povTerrain.lightAt(
                             origin.minX() + pose.x(), origin.minY() + renderY + 1, origin.minZ() + pose.z(), worldLight);
                     ReplayFullPlayerRenderer.renderCharacter(entityStack, bufSource, spec, actorScale, 0f,
-                            animSeconds, tint, actorLight, 1.0f, godView);
+                            animSeconds, tint, ReplayBlackout.withBlockLightFloor(actorLight, minBlockLight),
+                            1.0f, godView, firstPerson);
                     entityStack.popPose();
                 }
 
@@ -509,7 +514,7 @@ public final class ReplayPovSceneRenderer {
             }
 
             // 6. First-person hand + 3D held weapon pass
-            if (camera.mode() == CameraMode.FIRST_PERSON && camera.renderFirstPersonHand()
+            if (firstPerson && camera.renderFirstPersonHand()
                     && firstPersonSpec != null && subjectPose != null) {
                 RenderSystem.clear(GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX);
                 modelViewStack.identity();
@@ -521,18 +526,19 @@ public final class ReplayPovSceneRenderer {
                 PoseStack handPose = new PoseStack();
                 int handLight = povTerrain == null ? worldLight : povTerrain.lightAt(
                         origin.minX() + resolvedEye.x, origin.minY() + resolvedEye.y, origin.minZ() + resolvedEye.z, worldLight);
-                ReplayFirstPersonHands.render(mc, handPose, bufSource, firstPersonSpec, subjectPose, matchTick, handLight, handBob);
+                ReplayFirstPersonHands.render(mc, handPose, bufSource, firstPersonSpec, subjectPose, matchTick,
+                        ReplayBlackout.withBlockLightFloor(handLight, minBlockLight), handBob);
                 bufSource.endBatch();
             }
 
-            // 7. POV atmospheric screen overlays (Flashbang whiteout, Blackout dark vignette, Blindness, Disguise rim)
+            // 7. POV atmospheric screen overlays
             float flashAlpha = opts.flashEffect()
                     ? ReplaySkillEffectRegistry.flashIntensityFor(camera.subjectUuid(), model, matchTick) : 0f;
             boolean blind = subjectPose != null && subjectPose.hasStatus(LastMatchReplay.STATUS_BLIND);
             boolean disguisedPov = opts.disguisePovEffect() && subjectPose != null
                     && (subjectPose.has(LastMatchReplay.DISGUISED) || subjectPose.hasStatus(LastMatchReplay.STATUS_DISGUISED));
             if (flashAlpha > 0.01f || blackout || blind || disguisedPov) {
-                renderPovOverlays(flashAlpha, blackout, blind, disguisedPov, animSeconds);
+                renderPovOverlays(flashAlpha, softenedBlackout, deepBlackout, blind, disguisedPov, animSeconds);
             }
         } finally {
             if (prevScissor) {
@@ -707,8 +713,8 @@ public final class ReplayPovSceneRenderer {
         }
     }
 
-    private static void renderPovOverlays(float flashAlpha, boolean blackout, boolean blind,
-                                          boolean disguised, double animSec) {
+    private static void renderPovOverlays(float flashAlpha, boolean softenedBlackout, boolean deepBlackout,
+                                          boolean blind, boolean disguised, double animSec) {
         RenderSystem.setProjectionMatrix(new Matrix4f().setOrtho(0, 1, 1, 0, -1, 1), VertexSorting.ORTHOGRAPHIC_Z);
         var mv = RenderSystem.getModelViewStack();
         mv.identity();
@@ -720,7 +726,10 @@ public final class ReplayPovSceneRenderer {
         RenderSystem.defaultBlendFunc();
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
 
-        if (blackout || blind) {
+        if (softenedBlackout) {
+            drawScreenTint(ReplayBlackout.DIM_OVERLAY);
+        }
+        if (deepBlackout || blind) {
             float dark = blind ? 0.72f : (float) (0.34 + 0.06 * Math.sin(animSec * 4.5));
             drawEdgeVignette(ReplayPalette.alpha(ReplayPalette.NIGHT_0, dark), 0.28f);
         }
@@ -729,16 +738,19 @@ public final class ReplayPovSceneRenderer {
             drawEdgeVignette(ReplayPalette.alpha(ReplayPalette.DISGUISE, shimmer), 0.14f);
         }
         if (flashAlpha > 0.01f) {
-            int c = ReplayPalette.alpha(0xFFFFF8EE, Math.min(0.58, flashAlpha * 0.65));
-            BufferBuilder b = Tesselator.getInstance().begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
-            b.addVertex(0, 0, 0).setColor(c);
-            b.addVertex(0, 1, 0).setColor(c);
-            b.addVertex(1, 1, 0).setColor(c);
-            b.addVertex(1, 0, 0).setColor(c);
-            BufferUploader.drawWithShader(b.buildOrThrow());
+            drawScreenTint(ReplayPalette.alpha(0xFFFFF8EE, Math.min(0.58, flashAlpha * 0.65)));
         }
         RenderSystem.depthMask(true);
         RenderSystem.enableDepthTest();
+    }
+
+    private static void drawScreenTint(int color) {
+        BufferBuilder b = Tesselator.getInstance().begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        b.addVertex(0, 0, 0).setColor(color);
+        b.addVertex(0, 1, 0).setColor(color);
+        b.addVertex(1, 1, 0).setColor(color);
+        b.addVertex(1, 0, 0).setColor(color);
+        BufferUploader.drawWithShader(b.buildOrThrow());
     }
 
     private static void drawEdgeVignette(int edgeColor, float border) {

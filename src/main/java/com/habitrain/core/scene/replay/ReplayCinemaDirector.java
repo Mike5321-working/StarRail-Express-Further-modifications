@@ -847,7 +847,10 @@ public final class ReplayCinemaDirector {
             if (tb < cursor - 1.0) continue;
             boolean splitKill = opts.splitScreenKillPov()
                     && h.beatType() == ReplayVideoScript.BeatType.KILL
-                    && h.primaryActor() != null;
+                    && h.primaryActor() != null
+                    && h.primaryNode() != null
+                    && h.primaryNode().actor() != null
+                    && !h.primaryActor().equals(h.primaryNode().target());
 
             double leadTicks = splitKill ? 24.0 : 14.0;
             double approachStartTick = safeWindowStart(tb - leadTicks, cursor, tb);
@@ -896,13 +899,19 @@ public final class ReplayCinemaDirector {
             double slowTicks = slowDur * TICKS_PER_SECOND * h.beatType().slowRate;
             double afterEndTick = Math.min(endTick, tb + slowTicks);
             double povEscapeEnd = Math.min(endTick, tb + Math.max(slowTicks, 26.0));
+            double povAfterStart = tb;
+            if (splitKill && povEscapeEnd - povAfterStart < 14.0 && endTick > startTick) {
+                // On a final/match-ending kill, avoid locking the right POV panel on a static frame at endTick:
+                // play a slow-motion follow-through of the closing approach into the decisive blow.
+                povAfterStart = Math.max(startTick, povEscapeEnd - 14.0);
+            }
             outSegs.add(new DirectedSegment(
                     outSegs.size(), SegmentKind.AFTERMATH_SLOW,
                     splitKill ? CameraDirective.SPLIT_DIORAMA_AND_POV : CameraDirective.DIORAMA_CLOSEUP,
                     CutStyle.NONE, v, v + slowDur, tb, afterEndTick,
                     h.beatType().slowRate, h.beatType().slowRate,
                     false, splitKill, SHORT_SPLIT_LEFT_RATIO, SHORT_SPLIT_LEFT_RATIO,
-                    tb, povEscapeEnd, h.primaryActor(), h, 1.0, 1.0f, 0.0, 0.95, ""
+                    povAfterStart, povEscapeEnd, h.primaryActor(), h, 1.0, 1.0f, 0.0, 0.95, ""
             ));
             v += slowDur;
 

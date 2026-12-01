@@ -49,6 +49,10 @@ public final class ReplayForegroundWorld {
         void habitrain$oldFov(float fov);
     }
 
+    public interface Lightmap {
+        void habitrain$invalidateLightmap();
+    }
+
     private record Live(ClientLevel level, LocalPlayer player, Entity entity, Camera camera, net.minecraft.world.phys.Vec3 ears) {}
     private static volatile Live live;
     private static volatile Map<UUID,Integer> outlines = Map.of();
@@ -59,6 +63,16 @@ public final class ReplayForegroundWorld {
         return color == null ? java.util.OptionalInt.empty() : java.util.OptionalInt.of(color);
     }
     public static boolean rendering() { return live != null; }
+    public static boolean isRecordedActor(Player player) {
+        return rendering() && player instanceof RecordedActor;
+    }
+
+    private static boolean blackout;
+
+    public static int blackoutLightColor(int color) {
+        return blackout ? ReplayBlackout.lightmapColor(color) : color;
+    }
+
     private static volatile int filters;
     public static boolean looseEnd() { return (filters & 2)!=0; }
     private final Map<UUID,net.minecraft.client.multiplayer.PlayerInfo> bodySkins=new HashMap<>();
@@ -157,7 +171,7 @@ public final class ReplayForegroundWorld {
             }
             particleState.clear();
         }
-        try { camera.recorded = view.camera(tick); }
+        try { camera.recorded = view.camera(tick, actor.track); }
         catch (RuntimeException failure) { camera.recorded = null; LOGGER.debug("Skipped recorded camera on tick {}", (int) tick, failure); }
         try { hud = view.hud((int) tick); }
         catch (java.io.IOException | RuntimeException failure) { hud = null; LOGGER.debug("Skipped recorded HUD on tick {}", (int) tick, failure); }
@@ -175,12 +189,16 @@ public final class ReplayForegroundWorld {
         boolean hidden = client.options.hideGui;
         var oldHands = client.gameRenderer.itemInHandRenderer;
         var fields = (RendererFields) client.gameRenderer;
+        var lightmap = (Lightmap) client.gameRenderer.lightTexture();
+        boolean drawBlackout = model.blackoutAt(tick);
         float fov = fields.habitrain$fov(), oldFov = fields.habitrain$oldFov();
         oldCamera.setup(real, oldEntity == null ? body : oldEntity, !cameraType.isFirstPerson(), cameraType.isMirrored(), 1f);
         live = new Live(real, body, oldEntity, oldCamera, body.getEyePosition());
         var particleExchange = (ReplayParticleState.Exchange)client.particleEngine;
         particleExchange.habitrain$swap(particleState);
         try {
+            blackout = drawBlackout;
+            if (drawBlackout) lightmap.habitrain$invalidateLightmap();
             filters=camera.recorded==null?0:camera.recorded.filters(); activeSkins=bodySkins;
             io.wifi.starrailexpress.client.SREClient.moodComponent=observerMood;
             client.level = level;
@@ -278,6 +296,8 @@ public final class ReplayForegroundWorld {
             }
             return false;
         } finally {
+            blackout = false;
+            if (drawBlackout) lightmap.habitrain$invalidateLightmap();
             io.wifi.starrailexpress.client.SREClient.moodComponent=oldMood; filters=0; activeSkins=Map.of();
             particleExchange.habitrain$swap(particleState);
             renderedFov = 0;

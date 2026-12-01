@@ -4,12 +4,15 @@ import com.habitrain.core.api.client.scene.compat.SceneMaterialKey;
 import com.habitrain.core.scene.client.SceneMeshSet;
 import com.habitrain.core.scene.client.SceneShaders;
 import com.habitrain.core.scene.replay.ReplayFanCutaway;
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.VertexBuffer;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
 import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL30;
 
 import java.util.Arrays;
 import java.util.LinkedHashSet;
@@ -88,8 +91,20 @@ final class ReplayTerrainRenderer {
                     drawCustomOpaqueMaterial(mesh, allFans, visibleCount, key, modelView, projection);
                 }
             }
-            mesh.renderLayer(SceneMeshSet.Layer.TRANSLUCENT, modelView, projection, RenderType.translucent());
-            mesh.renderCustomTranslucentBatches(modelView, projection);
+            int prevDraw = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+            int prevRead = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+            int[] prevViewport = new int[4];
+            GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevViewport);
+            try {
+                mesh.renderLayer(SceneMeshSet.Layer.TRANSLUCENT, modelView, projection, RenderType.translucent());
+                mesh.renderCustomTranslucentBatches(modelView, projection);
+            } finally {
+                // Under Fabulous graphics, RenderType.translucent().clearRenderState() rebinds mainRenderTarget;
+                // always restore the active offscreen export/preview FBO and viewport.
+                GlStateManager._glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDraw);
+                GlStateManager._glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevRead);
+                RenderSystem.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+            }
         } finally {
             for (int i = 0; i < visibleCount; i++) {
                 visibleSlots[i].mesh = null;

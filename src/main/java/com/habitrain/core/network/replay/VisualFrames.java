@@ -73,12 +73,26 @@ public final class VisualFrames {
             float value = in.readFloat(); if (!(Math.abs(value) <= 65536)) throw new IOException("Invalid HUD coordinate"); return value;
         }
     }
+    public static boolean validCamera(byte[] camera) {
+        if (camera == null || camera.length == 0) return true;
+        try (var in = new DataInputStream(new ByteArrayInputStream(camera))) {
+            Camera.read(in);
+            return in.read() == -1;
+        } catch (IOException invalid) {
+            return false;
+        }
+    }
+    public static boolean validHud(byte[] hud) {
+        if (hud == null || hud.length == 0) return true;
+        try (var in = new DataInputStream(new ByteArrayInputStream(hud))) {
+            Hud.read(in);
+            return in.read() == -1;
+        } catch (IOException invalid) {
+            return false;
+        }
+    }
     public static boolean valid(byte[] camera, byte[] hud) {
-        try {
-            if (camera.length != 0) try (var in = new DataInputStream(new ByteArrayInputStream(camera))) { Camera.read(in); if (in.read() != -1) return false; }
-            if (hud.length != 0) try (var in = new DataInputStream(new ByteArrayInputStream(hud))) { Hud.read(in); if (in.read() != -1) return false; }
-            return true;
-        } catch (IOException invalid) { return false; }
+        return validCamera(camera) && validHud(hud);
     }
     public static Map<UUID,Integer> outlines(DataInputStream in) throws IOException {
         int count = in.readUnsignedShort(); if (count > 128 || in.available() != count*20) throw new IOException("Invalid outlines");

@@ -111,8 +111,10 @@ public final class ReplayVisualClient {
         var mood=io.wifi.starrailexpress.client.SREClient.moodComponent;
         int filters=(mood!=null && mood.isLowerThanDepressed()?1:0) | (io.wifi.starrailexpress.client.SREClient.getLooseEndPenalty()?2:0);
         var renderer=(com.habitrain.core.client.mixin.ReplayHandHeights)client.gameRenderer.itemInHandRenderer;
-        var hands=new VisualFrames.Hands(renderer.habitrain$oldMain(),renderer.habitrain$main(),renderer.habitrain$oldOff(),renderer.habitrain$off(),client.player.oAttackAnim,client.player.attackAnim,client.player.swingingArm==net.minecraft.world.InteractionHand.OFF_HAND);
-        var cameraBytes = new VisualFrames.Camera(pos.x, pos.y, pos.z, camera.getYRot(), camera.getXRot(), opticalFov > 0 ? opticalFov : client.options.fov().get(), client.player.isSpectator(), client.options.hideGui,filters,hands).encode();
+        var hands=new VisualFrames.Hands(unit(renderer.habitrain$oldMain()),unit(renderer.habitrain$main()),unit(renderer.habitrain$oldOff()),unit(renderer.habitrain$off()),unit(client.player.oAttackAnim),unit(client.player.attackAnim),client.player.swingingArm==net.minecraft.world.InteractionHand.OFF_HAND);
+        float fov = opticalFov > 0 ? opticalFov : client.options.fov().get();
+        fov = Float.isFinite(fov) ? Math.clamp(fov, 1f, 179f) : 70f;
+        var cameraBytes = new VisualFrames.Camera(pos.x, pos.y, pos.z, camera.getYRot(), camera.getXRot(), fov, client.player.isSpectator(), client.options.hideGui,filters,hands).encode();
         byte[] hud = client.screen == null && !client.options.hideGui ? pendingHud : new VisualFrames.Hud(1, 1, List.of()).encode();
         byte[] viewChange = Arrays.equals(cameraBytes, previousCamera) ? EMPTY : cameraBytes;
         byte[] hudChange = Arrays.equals(hud, previousHud) ? EMPTY : hud;
@@ -121,6 +123,7 @@ public final class ReplayVisualClient {
         if (viewChange.length > 0 || hudChange.length > 0 || colors.length > 0) ClientPlayNetworking.send(new VisualPackets.Frame(round, viewChange, hudChange,colors));
         previousCamera = cameraBytes; previousHud = hud;
     }
+    static float unit(float value) { return Float.isFinite(value) ? Math.clamp(value, 0f, 1f) : 0f; }
     static void paint(Minecraft client, GuiGraphics graphics, VisualFrames.Hud hud) {
         if (hud == null || hud.draws().isEmpty()) return;
         graphics.pose().pushPose();

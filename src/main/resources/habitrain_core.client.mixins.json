@@ -27,6 +27,8 @@
         "DroneMinecraftKeyMixin",
         "ReplayBoardButtonUseMixin",
         "ReplayExportRenderMixin",
+        "ReplayPlayerSkinLayersMixin",
+        "ReplayBlackoutLightmapMixin",
         "ReplayParticleMixin",
         "ReplayEffectSoundMixin",
         "ReplayVisualHudMixin",

@@ -1,10 +1,12 @@
 package com.habitrain.core.scene.client.replay;
 
 import com.habitrain.core.network.replay.*;
+import com.habitrain.core.scene.replay.ReplayTrackSampler;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket;
 import net.minecraft.client.particle.ParticleEngine;
+import org.jetbrains.annotations.Nullable;
 import java.io.*;
 import java.util.*;
 
@@ -78,16 +80,61 @@ final class RecordedView {
         return spectator;
     }
     VisualFrames.Camera camera(double tick) {
-        var left = cameras.floorEntry((int)tick);
-        var source=cameras;
-        if (left == null || left.getValue() == null) { source=fallbackCameras; left=source.floorEntry((int)tick); }
+        return camera(tick, null);
+    }
+
+    VisualFrames.Camera camera(double tick, @Nullable ReplayTrackSampler track) {
+        int wholeTick = (int) tick;
+        var left = cameras.floorEntry(wholeTick);
+        var source = cameras;
+        var fallback = fallbackCameras.floorEntry(wholeTick);
+        if (left == null || left.getValue() == null) {
+            source = fallbackCameras;
+            left = fallback;
+        } else if (fallback != null && fallback.getValue() != null && fallback.getKey() > left.getKey()) {
+            var nextClient = cameras.higherEntry(left.getKey());
+            boolean clientStalled = wholeTick - left.getKey() > 4
+                    && (nextClient == null || nextClient.getValue() == null || nextClient.getKey() - left.getKey() > 4);
+            if (clientStalled) {
+                source = fallbackCameras;
+                left = fallback;
+            }
+        }
         if (left == null || left.getValue() == null) return null;
-        var start = left.getValue(); var right = source.higherEntry(left.getKey());
-        if (right == null || right.getValue() == null || right.getKey()-left.getKey() > 4) return start;
-        var end = right.getValue(); double part = (tick-left.getKey())/(right.getKey()-left.getKey());
-        double dx=end.x()-start.x(), dy=end.y()-start.y(), dz=end.z()-start.z();
-        if (dx*dx+dy*dy+dz*dz > 64 || end.spectator()!=start.spectator()) return start;
-        return new VisualFrames.Camera(start.x()+dx*part,start.y()+dy*part,start.z()+dz*part,start.yaw()+(float)part*net.minecraft.util.Mth.wrapDegrees(end.yaw()-start.yaw()),start.pitch()+(float)part*(end.pitch()-start.pitch()),start.fov(),start.spectator(),start.hideGui(),start.filters(),start.hands());
+        var start = left.getValue();
+        var right = source.higherEntry(left.getKey());
+        if (right == null || right.getValue() == null || right.getKey() - left.getKey() > 4) {
+            if (track != null && isCameraStalledAgainstTrack(left.getKey(), right, tick, track)) return null;
+            return start;
+        }
+        var end = right.getValue();
+        double part = (tick - left.getKey()) / (right.getKey() - left.getKey());
+        double dx = end.x() - start.x(), dy = end.y() - start.y(), dz = end.z() - start.z();
+        if (dx * dx + dy * dy + dz * dz > 64 || end.spectator() != start.spectator()) return start;
+        return new VisualFrames.Camera(start.x() + dx * part, start.y() + dy * part, start.z() + dz * part,
+                start.yaw() + (float) part * net.minecraft.util.Mth.wrapDegrees(end.yaw() - start.yaw()),
+                start.pitch() + (float) part * (end.pitch() - start.pitch()),
+                start.fov(), start.spectator(), start.hideGui(), start.filters(), start.hands());
+    }
+
+    private static boolean isCameraStalledAgainstTrack(int cameraTick,
+                                                       @Nullable Map.Entry<Integer, VisualFrames.Camera> next,
+                                                       double tick,
+                                                       ReplayTrackSampler track) {
+        if (tick - cameraTick <= 4.0) return false;
+        if (next != null && next.getValue() != null && next.getKey() - cameraTick <= 10) return false;
+        var now = track.sample(tick);
+        var then = track.sample(cameraTick);
+        if (now.state() != ReplayTrackSampler.State.ALIVE || then.state() != ReplayTrackSampler.State.ALIVE) {
+            return false;
+        }
+        double dx = now.x() - then.x();
+        double dy = now.y() - then.y();
+        double dz = now.z() - then.z();
+        if (dx * dx + dy * dy + dz * dz > 0.25) return true;
+        float dYaw = Math.abs(net.minecraft.util.Mth.wrapDegrees(now.headYaw() - then.headYaw()));
+        float dPitch = Math.abs(now.pitch() - then.pitch());
+        return dYaw > 8.0f || dPitch > 8.0f;
     }
     VisualFrames.Hud hud(int tick) throws IOException {
         var key = hudKeys.floor(tick);

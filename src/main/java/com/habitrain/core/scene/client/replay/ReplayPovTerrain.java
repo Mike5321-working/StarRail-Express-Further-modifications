@@ -119,7 +119,7 @@ final class ReplayPovTerrain {
     }
 
     void renderDoors(Minecraft client, Matrix4f sourceModel, MultiBufferSource buffers,
-                     @Nullable ReplayDioramaMesh.DynamicWorld dynamicWorld, int fallbackLight) {
+                     @Nullable ReplayDioramaMesh.DynamicWorld dynamicWorld, int fallbackLight, int minBlockLight) {
         var source = asset.sourceBounds;
         var stack = new PoseStack();
         for (DoorBlockEntity door : doors()) {
@@ -131,7 +131,8 @@ final class ReplayPovTerrain {
             stack.pushPose();
             stack.mulPose(sourceModel);
             stack.translate(localX, localY, localZ);
-            renderDoor(client, door, stack, buffers, doorLight(pos, fallbackLight));
+            renderDoor(client, door, stack, buffers,
+                    ReplayBlackout.withBlockLightFloor(doorLight(pos, fallbackLight), minBlockLight));
             stack.popPose();
         }
     }
