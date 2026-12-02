@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -93,24 +95,62 @@ class VersionConstantsConsistencyTest {
                 "CoreApi must not reference internal layers");
     }
 
+    /**
+     * Regression guard for #52: ensures README.md and docs/版本与安装依赖.md stay strictly in sync
+     * with the actual SHA-256 checksums of the pinned SRE JARs tracked under libs/.
+     */
+    @Test
+    void pinnedSreDependencyChecksumsMatchDocumentation() throws Exception {
+        String prodSha = sha256Of(resolveProjectFile("libs/star_rail_express-4.3.0.jar"));
+        String devSha = sha256Of(resolveProjectFile("libs/star_rail_express-4.3.0-dev.jar"));
+
+        String readme = readProjectFile("README.md");
+        assertTrue(readme.contains("star_rail_express-4.3.0.jar\n" + prodSha)
+                        || readme.contains("star_rail_express-4.3.0.jar\r\n" + prodSha),
+                "README.md SHA-256 for star_rail_express-4.3.0.jar must match libs/ file (" + prodSha + ")");
+        assertTrue(readme.contains("star_rail_express-4.3.0-dev.jar\n" + devSha)
+                        || readme.contains("star_rail_express-4.3.0-dev.jar\r\n" + devSha),
+                "README.md SHA-256 for star_rail_express-4.3.0-dev.jar must match libs/ file (" + devSha + ")");
+
+        String installDoc = readProjectFile("docs/版本与安装依赖.md");
+        assertTrue(installDoc.contains(prodSha),
+                "docs/版本与安装依赖.md must list the exact SHA-256 for libs/star_rail_express-4.3.0.jar (" + prodSha + ")");
+    }
+
     // ==================== helpers ====================
 
-    private static String readProjectFile(String relative) throws Exception {
+    private static Path resolveProjectFile(String relative) throws Exception {
         Path path = Path.of(relative);
-        if (!Files.isRegularFile(path)) {
-            // Gradle 的测试工作目录已做 staging 处理，回退到从类位置向上找项目根。
-            Path cursor = Path.of(CoreApi.class.getProtectionDomain().getCodeSource()
-                    .getLocation().toURI()).toAbsolutePath();
-            for (int i = 0; i < 8 && cursor != null; i++) {
-                Path candidate = cursor.resolve(relative);
-                if (Files.isRegularFile(candidate)) {
-                    return Files.readString(candidate, StandardCharsets.UTF_8);
-                }
-                cursor = cursor.getParent();
-            }
-            throw new IllegalStateException("cannot locate " + relative);
+        if (Files.isRegularFile(path)) {
+            return path;
         }
-        return Files.readString(path, StandardCharsets.UTF_8);
+        // Gradle 的测试工作目录已做 staging 处理，回退到从类位置向上找项目根。
+        Path cursor = Path.of(CoreApi.class.getProtectionDomain().getCodeSource()
+                .getLocation().toURI()).toAbsolutePath();
+        for (int i = 0; i < 8 && cursor != null; i++) {
+            Path candidate = cursor.resolve(relative);
+            if (Files.isRegularFile(candidate)) {
+                return candidate;
+            }
+            cursor = cursor.getParent();
+        }
+        throw new IllegalStateException("cannot locate " + relative);
+    }
+
+    private static String readProjectFile(String relative) throws Exception {
+        return Files.readString(resolveProjectFile(relative), StandardCharsets.UTF_8);
+    }
+
+    private static String sha256Of(Path file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (var in = Files.newInputStream(file)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) digest.update(buf, 0, n);
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static String property(String properties, String key) {

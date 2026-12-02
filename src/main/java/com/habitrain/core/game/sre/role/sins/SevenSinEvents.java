@@ -46,8 +46,11 @@ public final class SevenSinEvents {
             }
         });
 
+        io.wifi.starrailexpress.event.OnGameInitialized.EVENT.register(
+                com.habitrain.core.game.sre.role.HabiRoundSession::beginRound);
         io.wifi.starrailexpress.event.OnGameStarted.EVENT.register(SlothComponent::resetRound);
-        com.habitrain.core.game.sre.match.MatchEventBridge.CLEANUP.register((level, published) -> SlothComponent.resetRound(level));
+        com.habitrain.core.game.sre.match.MatchEventBridge.CLEANUP.register((level, published) ->
+                com.habitrain.core.game.sre.role.HabiRoundSession.endRound(level));
 
         try {
             ServerMessageEvents.ALLOW_CHAT_MESSAGE.register((message, sender, params) -> {

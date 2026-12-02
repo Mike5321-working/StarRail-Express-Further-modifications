@@ -20,6 +20,7 @@ public abstract class SreMatchFinalizationMixin {
     @Inject(method = "finalizeGame", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
             target = "Lio/wifi/starrailexpress/api/GameMode;recordWinStats(Lnet/minecraft/server/level/ServerLevel;Lio/wifi/starrailexpress/cca/SREGameRoundEndComponent;Lio/wifi/starrailexpress/cca/SREGameWorldComponent;)V"))
     private static void habitrain$afterRecordWinStats(ServerLevel level, CallbackInfo callback) {
+        com.habitrain.core.role.behavior.RoleEventDispatcher.INSTANCE.applyPendingPostStatsWinPatch(level);
         MatchEventBridge.onAfterRecordWinStats(level);
     }
 }

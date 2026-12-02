@@ -127,6 +127,7 @@ public final class MatchEventBridge {
 
     private static void dispatchRoundEnded(ServerLevel level, @Nullable SREGameWorldComponent game) {
         if (!DELIVERED_ROUND_END.add(level.dimension())) return;
+        com.habitrain.core.role.behavior.RoleEventDispatcher.INSTANCE.applyPendingPostStatsWinPatch(level);
         dispatchSettlement(() -> MatchSettlementFactory.fromRecordedStats(level,
                 game == null ? SREGameWorldComponent.KEY.get(level) : game), settlement -> {
             try { GameEndTransitionCoordinator.onWinStatsRecorded(level, settlement); }

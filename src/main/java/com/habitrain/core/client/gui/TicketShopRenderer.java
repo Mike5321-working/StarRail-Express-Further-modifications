@@ -155,8 +155,8 @@ public final class TicketShopRenderer {
 
     private Price priceOf(StoreItemWidget widget, ShopEntry entry) {
         int base = ShopPriceClientCache.overrideBasePrice(widget.index, entry.stack(), entry.price());
-        int effective = mc.player == null ? base : DynamicShopComponent.KEY.get(mc.player).effectivePrice(
-                BuiltInRegistries.ITEM.getKey(entry.stack().getItem()), base);
+        int effective = mc.player == null ? base
+                : com.habitrain.core.game.sre.modifier.virtue.TemperanceVirtue.effectiveBuyPrice(mc.player, entry, base);
         var apple = AppleShopPriceDisplay.quote(widget, entry, base);
         return apple == null ? new Price(base, effective, false)
                 : new Price(apple.normalPrice(), apple.price(), true);

@@ -128,6 +128,11 @@ public final class SevenSinV2BehaviorHooks {
         }
 
         @Override
+        public void onLost(ServerPlayer player, RoleHookContext ctx) {
+            WrathComponent.retireRole(player);
+        }
+
+        @Override
         public void onGameTrueStart(ServerLevel level, RoleHookContext ctx) {
             WrathComponent.onRoundReady(level);
         }
@@ -137,6 +142,11 @@ public final class SevenSinV2BehaviorHooks {
         @Override
         public void onAssigned(ServerPlayer player, RoleHookContext ctx) {
             GreedComponent.KEY.get(player).init();
+        }
+
+        @Override
+        public void onLost(ServerPlayer player, RoleHookContext ctx) {
+            GreedComponent.retireRole(player);
         }
     };
 
@@ -171,6 +181,11 @@ public final class SevenSinV2BehaviorHooks {
         @Override
         public void onAssigned(ServerPlayer player, RoleHookContext ctx) {
             SlothComponent.KEY.get(player).init();
+        }
+
+        @Override
+        public void onLost(ServerPlayer player, RoleHookContext ctx) {
+            SlothComponent.retireSlothRole(player);
         }
     };
 

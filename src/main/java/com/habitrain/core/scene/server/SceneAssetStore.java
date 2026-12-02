@@ -48,6 +48,8 @@ public final class SceneAssetStore implements SceneAssetBridge {
     private final Map<String, SceneAssetDescriptor> mapIndex = new ConcurrentHashMap<>();
     // Deleted from the published index, but still downloadable by scenes that already use this hash.
     private final Map<String, SceneAssetDescriptor> retiredAssets = new ConcurrentHashMap<>();
+    // Hashes referenced by index.json.bak so a fallback recovery always finds intact .hscene bytes.
+    private volatile Set<String> backupReferencedHashes = Set.of();
 
     private SceneAssetStore() {}
 
@@ -62,6 +64,7 @@ public final class SceneAssetStore implements SceneAssetBridge {
             this.storageDir = null;
             this.stagingDir = null;
             this.mapIndex.clear();
+            this.backupReferencedHashes = Set.of();
             return;
         }
         File storage = new File(worldDirectory, DIR_NAME);
@@ -78,6 +81,7 @@ public final class SceneAssetStore implements SceneAssetBridge {
         // Staging sessions are intentionally memory-only. A server restart can never
         // promote an unauthenticated leftover from the previous process.
         discardAllStagingFiles();
+        sweepOrphanPromoteTemps(storage);
         loadIndex();
     }
 
@@ -89,27 +93,93 @@ public final class SceneAssetStore implements SceneAssetBridge {
         return stagingDir;
     }
 
+    private static void sweepOrphanPromoteTemps(File storage) {
+        if (storage == null || !storage.isDirectory()) return;
+        File[] files = storage.listFiles(file -> file.isFile()
+                && (file.getName().startsWith(".scene-promote-") || file.getName().startsWith(".scene-index-"))
+                && file.getName().endsWith(".tmp"));
+        if (files == null) return;
+        for (File f : files) {
+            try { Files.deleteIfExists(f.toPath()); } catch (IOException ignored) {}
+        }
+    }
+
+    private static Map<String, SceneAssetDescriptor> parseAndValidateIndex(File storage, JsonObject root) {
+        if (root == null) return null;
+        Map<String, SceneAssetDescriptor> parsed = new LinkedHashMap<>();
+        for (Map.Entry<String, com.google.gson.JsonElement> e : root.entrySet()) {
+            if (!e.getValue().isJsonObject()) return null;
+            SceneAssetDescriptor desc = SceneAssetDescriptor.fromJson(e.getValue().getAsJsonObject());
+            if (!desc.isValid()) return null;
+            String sha = desc.sha256().toLowerCase(Locale.ROOT);
+            File assetFile = new File(storage, sha + ".hscene");
+            if (!assetFile.isFile() || assetFile.length() != desc.compressedSize()) {
+                return null;
+            }
+            parsed.put(e.getKey(), desc);
+        }
+        return parsed;
+    }
+
+    private static Set<String> readHashesFromFile(File file) {
+        if (file == null || !file.isFile()) return Set.of();
+        try {
+            String raw = Files.readString(file.toPath());
+            JsonObject root = GSON.fromJson(raw, JsonObject.class);
+            if (root == null) return Set.of();
+            Set<String> hashes = new HashSet<>();
+            for (Map.Entry<String, com.google.gson.JsonElement> e : root.entrySet()) {
+                if (e.getValue().isJsonObject()) {
+                    SceneAssetDescriptor desc = SceneAssetDescriptor.fromJson(e.getValue().getAsJsonObject());
+                    if (desc.isValid()) {
+                        hashes.add(desc.sha256().toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+            return hashes.isEmpty() ? Set.of() : Set.copyOf(hashes);
+        } catch (Exception ignored) {
+            return Set.of();
+        }
+    }
+
+    private static Set<String> collectHashes(Collection<SceneAssetDescriptor> descriptors) {
+        if (descriptors == null || descriptors.isEmpty()) return Set.of();
+        Set<String> hashes = new HashSet<>();
+        for (SceneAssetDescriptor desc : descriptors) {
+            if (desc != null && desc.isValid()) {
+                hashes.add(desc.sha256().toLowerCase(Locale.ROOT));
+            }
+        }
+        return hashes.isEmpty() ? Set.of() : Set.copyOf(hashes);
+    }
+
     private synchronized void loadIndex() {
         mapIndex.clear();
+        backupReferencedHashes = Set.of();
         File storage = this.storageDir;
         if (storage == null || !storage.exists()) return;
 
         File indexFile = new File(storage, INDEX_FILE_NAME);
-        if (!indexFile.exists()) return;
+        File backupFile = new File(storage, INDEX_FILE_NAME + ".bak");
+        if (!indexFile.exists() && !backupFile.exists()) return;
 
         try {
-            AtomicJsonFiles.JsonLoad<JsonObject> load = AtomicJsonFiles.readJson(indexFile.toPath(), JsonObject.class, GSON);
-            if (load.ok() && load.value() != null) {
-                JsonObject root = load.value();
-                for (Map.Entry<String, com.google.gson.JsonElement> e : root.entrySet()) {
-                    if (e.getValue().isJsonObject()) {
-                        SceneAssetDescriptor desc = SceneAssetDescriptor.fromJson(e.getValue().getAsJsonObject());
-                        if (desc.isValid()) {
-                            mapIndex.put(e.getKey(), desc);
+            AtomicJsonFiles.JsonLoad<JsonObject> load = AtomicJsonFiles.readJsonValidated(
+                    indexFile.toPath(),
+                    JsonObject.class,
+                    GSON,
+                    root -> {
+                        if (parseAndValidateIndex(storage, root) == null) {
+                            throw new IllegalArgumentException("Scene asset index validation failed");
                         }
-                    }
+                    });
+            if (load.ok() && load.value() != null) {
+                Map<String, SceneAssetDescriptor> validated = parseAndValidateIndex(storage, load.value());
+                if (validated != null) {
+                    mapIndex.putAll(validated);
                 }
             }
+            backupReferencedHashes = readHashesFromFile(backupFile);
             LOGGER.info("已加载移动场景资产索引: {} 个地图资产", mapIndex.size());
         } catch (Exception e) {
             LOGGER.error("读取场景资产 index.json 失败", e);
@@ -120,11 +190,22 @@ public final class SceneAssetStore implements SceneAssetBridge {
         File storage = this.storageDir;
         if (storage == null) return false;
         File indexFile = new File(storage, INDEX_FILE_NAME);
+        Set<String> previousBackup = this.backupReferencedHashes;
+        Set<String> nextBackup = readHashesFromFile(indexFile);
         JsonObject root = new JsonObject();
         for (Map.Entry<String, SceneAssetDescriptor> e : mapIndex.entrySet()) {
             root.add(e.getKey(), e.getValue().toJson());
         }
-        return AtomicJsonFiles.writeJson(indexFile.toPath(), root, GSON, true);
+        boolean ok = AtomicJsonFiles.writeJson(indexFile.toPath(), root, GSON, true);
+        if (ok) {
+            this.backupReferencedHashes = nextBackup;
+            for (String stale : previousBackup) {
+                if (!nextBackup.contains(stale)) {
+                    deleteUnreferencedAssetFile(stale);
+                }
+            }
+        }
+        return ok;
     }
 
     /**
@@ -165,23 +246,29 @@ public final class SceneAssetStore implements SceneAssetBridge {
                 fos.getFD().sync();
             }
 
-            try {
-                Files.move(tempFile.toPath(), targetFile.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
-                Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            }
-            tempFile = null;
-
             String unreferencedOldHash = null;
             synchronized (this) {
                 if (this.storageDir != storage) {
                     return false;
                 }
+                boolean movedLive = false;
+                if (!targetFile.isFile()) {
+                    try {
+                        Files.move(tempFile.toPath(), targetFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
+                        Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    tempFile = null;
+                    movedLive = true;
+                }
                 SceneAssetDescriptor previous = mapIndex.put(normalizedMapKey, descriptor);
                 if (!saveIndex()) {
                     if (previous == null) mapIndex.remove(normalizedMapKey);
                     else mapIndex.put(normalizedMapKey, previous);
+                    if (movedLive) {
+                        deleteUnreferencedAssetFile(sha256);
+                    }
                     return false;
                 }
                 // 直接覆盖发布时废弃旧增量补丁，并回收不再被任何资产键引用的旧 .hscene 文件
@@ -256,12 +343,31 @@ public final class SceneAssetStore implements SceneAssetBridge {
         final String stagingId, mapKey;
         final SceneAssetDescriptor descriptor, previous;
         final ScenePreparedIndex index;
+        final Path livePath;
+        Path stagedLiveTemp;
+        Set<String> retiredBackupHashes = Set.of();
+
         PreparedPromotion(StorageLocation owner, long revision, String stagingId, String mapKey,
-                          SceneAssetDescriptor descriptor, SceneAssetDescriptor previous, ScenePreparedIndex index) {
+                          SceneAssetDescriptor descriptor, SceneAssetDescriptor previous,
+                          ScenePreparedIndex index, Path livePath, Path stagedLiveTemp) {
             this.owner = owner; this.revision = revision; this.stagingId = stagingId; this.mapKey = mapKey;
             this.descriptor = descriptor; this.previous = previous; this.index = index;
+            this.livePath = livePath; this.stagedLiveTemp = stagedLiveTemp;
         }
-        @Override public void close() throws IOException { index.close(); }
+
+        @Override public void close() throws IOException {
+            IOException first = null;
+            if (stagedLiveTemp != null) {
+                try { Files.deleteIfExists(stagedLiveTemp); }
+                catch (IOException e) { first = e; }
+            }
+            try { index.close(); }
+            catch (IOException e) {
+                if (first == null) first = e;
+                else first.addSuppressed(e);
+            }
+            if (first != null) throw first;
+        }
     }
 
     /** Hash/copy/fsync/JSON preparation runs outside the store and staging-service monitors. */
@@ -281,6 +387,7 @@ public final class SceneAssetStore implements SceneAssetBridge {
         String key = normalizeMapKey(mapKey);
         String sha = descriptor.sha256().toLowerCase(Locale.ROOT);
         Path staged = stagingPath(owner.staging(), stagingId);
+        Path stagedLiveTemp = null;
         try {
             byte[] bytes = Files.readAllBytes(staged);
             if (bytes.length != descriptor.compressedSize()
@@ -291,14 +398,13 @@ public final class SceneAssetStore implements SceneAssetBridge {
                     || !decoded.fingerprint.equals(descriptor.fingerprint())) return null;
             Path live = owner.storage().toPath().resolve(sha + ".hscene");
             if (!Files.isRegularFile(live)) {
-                Path temp = Files.createTempFile(owner.storage().toPath(), ".scene-promote-", ".tmp");
-                try {
-                    Files.write(temp, bytes);
-                    try (var channel = java.nio.channels.FileChannel.open(temp, java.nio.file.StandardOpenOption.WRITE)) {
-                        channel.force(true);
-                    }
-                    ScenePreparedIndex.move(temp, live);
-                } finally { Files.deleteIfExists(temp); }
+                // Keep bytes under an isolated temp filename until commitPromotion succeeds so
+                // revision mismatches, cancellations, or index write failures never leave orphan .hscene files.
+                stagedLiveTemp = Files.createTempFile(owner.storage().toPath(), ".scene-promote-", ".tmp");
+                Files.write(stagedLiveTemp, bytes);
+                try (var channel = java.nio.channels.FileChannel.open(stagedLiveTemp, java.nio.file.StandardOpenOption.WRITE)) {
+                    channel.force(true);
+                }
             } else if (!SceneAssetCodec.calculateSha256(Files.readAllBytes(live)).equalsIgnoreCase(sha)) {
                 return null;
             }
@@ -307,8 +413,12 @@ public final class SceneAssetStore implements SceneAssetBridge {
             after.put(key, descriptor);
             ScenePreparedIndex index = ScenePreparedIndex.prepare(owner.storage().toPath().resolve(INDEX_FILE_NAME),
                     oldIndex, descriptorJson(after), GSON);
-            return new PreparedPromotion(owner, revision, stagingId, key, descriptor, before.get(key), index);
+            return new PreparedPromotion(owner, revision, stagingId, key, descriptor, before.get(key),
+                    index, live, stagedLiveTemp);
         } catch (Exception failure) {
+            if (stagedLiveTemp != null) {
+                try { Files.deleteIfExists(stagedLiveTemp); } catch (IOException ignored) {}
+            }
             LOGGER.error("准备暂存场景资产发布失败: stagingId=" + stagingId, failure);
             return null;
         }
@@ -323,12 +433,28 @@ public final class SceneAssetStore implements SceneAssetBridge {
     /** Caller may hold a lifecycle lock: only renames and in-memory publication are allowed here. */
     synchronized boolean commitPromotion(PreparedPromotion prepared) {
         if (prepared == null || location != prepared.owner || indexRevision != prepared.revision) return false;
+        boolean movedLive = false;
         try {
+            if (prepared.stagedLiveTemp != null) {
+                if (!Files.isRegularFile(prepared.livePath)) {
+                    ScenePreparedIndex.move(prepared.stagedLiveTemp, prepared.livePath);
+                    movedLive = true;
+                } else {
+                    Files.deleteIfExists(prepared.stagedLiveTemp);
+                }
+                prepared.stagedLiveTemp = null;
+            }
             prepared.index.commit();
+            Set<String> oldBackup = this.backupReferencedHashes;
+            this.backupReferencedHashes = collectHashes(mapIndex.values());
+            prepared.retiredBackupHashes = oldBackup;
             mapIndex.put(prepared.mapKey, prepared.descriptor);
             indexRevision++;
             return true;
         } catch (IOException failure) {
+            if (movedLive) {
+                deleteUnreferencedAssetFile(prepared.descriptor.sha256());
+            }
             LOGGER.error("提交场景资产索引失败；旧 descriptor 保持不变", failure);
             return false;
         }
@@ -337,9 +463,14 @@ public final class SceneAssetStore implements SceneAssetBridge {
     void finishPromotion(PreparedPromotion prepared) {
         discardStagedAsset(prepared.owner, prepared.stagingId);
         synchronized (this) {
-            if (location == prepared.owner && prepared.previous != null
-                    && !prepared.previous.sha256().equalsIgnoreCase(prepared.descriptor.sha256())) {
-                deleteUnreferencedAssetFile(prepared.previous.sha256());
+            if (location == prepared.owner) {
+                if (prepared.previous != null
+                        && !prepared.previous.sha256().equalsIgnoreCase(prepared.descriptor.sha256())) {
+                    deleteUnreferencedAssetFile(prepared.previous.sha256());
+                }
+                for (String retiredBackupHash : prepared.retiredBackupHashes) {
+                    deleteUnreferencedAssetFile(retiredBackupHash);
+                }
             }
         }
     }
@@ -433,16 +564,18 @@ public final class SceneAssetStore implements SceneAssetBridge {
         return mapKey == null || mapKey.isBlank() ? com.habitrain.core.api.scene.SceneMotionSettings.DEFAULT_MAP_KEY : mapKey.trim();
     }
 
-    private void deleteUnreferencedAssetFile(String sha256) {
+    private synchronized void deleteUnreferencedAssetFile(String sha256) {
         File storage = this.storageDir;
         if (storage == null || !SceneAssetDescriptor.isValidSha256(sha256)) return;
-        if (retiredAssets.containsKey(sha256)) return;
+        String norm = sha256.trim().toLowerCase(Locale.ROOT);
+        if (retiredAssets.containsKey(norm)) return;
+        if (backupReferencedHashes.contains(norm)) return;
         for (SceneAssetDescriptor desc : mapIndex.values()) {
-            if (desc != null && desc.sha256().equalsIgnoreCase(sha256)) {
+            if (desc != null && desc.sha256().equalsIgnoreCase(norm)) {
                 return;
             }
         }
-        File file = new File(storage, sha256.trim().toLowerCase(Locale.ROOT) + ".hscene");
+        File file = new File(storage, norm + ".hscene");
         try {
             Files.deleteIfExists(file.toPath());
         } catch (IOException e) {

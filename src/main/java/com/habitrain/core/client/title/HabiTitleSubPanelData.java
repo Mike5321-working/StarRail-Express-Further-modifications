@@ -108,12 +108,20 @@ public final class HabiTitleSubPanelData {
         LAN
     }
 
+    public record ServerSnapshot(long version, List<ServerEntry> entries) {}
+
+    public record WorldSnapshot(long version, List<WorldEntry> entries) {}
+
     private final ServerStatusPinger pinger = new ServerStatusPinger();
     private final AtomicInteger serverGeneration = new AtomicInteger(0);
     private final AtomicInteger worldGeneration = new AtomicInteger(0);
-    private final List<ServerEntry> savedServers = new CopyOnWriteArrayList<>();
-    private final List<ServerEntry> lanServers = new CopyOnWriteArrayList<>();
-    private final List<WorldEntry> worlds = new CopyOnWriteArrayList<>();
+    private final Object serverListLock = new Object();
+    private final Object worldListLock = new Object();
+    private List<ServerEntry> savedServers = List.of();
+    private List<ServerEntry> lanServers = List.of();
+    private List<WorldEntry> worlds = List.of();
+    private long serverListVersion;
+    private long worldListVersion;
 
     private @Nullable ExecutorService pingExecutor;
     private @Nullable LanServerDetection.LanServerList lanServerList;
@@ -139,19 +147,34 @@ public final class HabiTitleSubPanelData {
         return v;
     }
 
+    /** Returns an atomic versioned snapshot of saved servers followed by live LAN servers. */
+    public ServerSnapshot getServerSnapshot() {
+        synchronized (serverListLock) {
+            int total = savedServers.size() + lanServers.size();
+            if (total == 0) {
+                return new ServerSnapshot(serverListVersion, Collections.emptyList());
+            }
+            List<ServerEntry> out = new ArrayList<>(total);
+            out.addAll(savedServers);
+            out.addAll(lanServers);
+            return new ServerSnapshot(serverListVersion, List.copyOf(out));
+        }
+    }
+
     /** Returns combined snapshot of saved servers followed by live LAN servers. */
     public List<ServerEntry> getServerEntries() {
-        int total = savedServers.size() + lanServers.size();
-        if (total == 0) return Collections.emptyList();
-        List<ServerEntry> out = new ArrayList<>(total);
-        out.addAll(savedServers);
-        out.addAll(lanServers);
-        return out;
+        return getServerSnapshot().entries();
+    }
+
+    /** Returns an atomic versioned snapshot of discovered local worlds. */
+    public WorldSnapshot getWorldSnapshot() {
+        synchronized (worldListLock) {
+            return new WorldSnapshot(worldListVersion, worlds);
+        }
     }
 
     public List<WorldEntry> getWorldEntries() {
-        if (worlds.isEmpty()) return Collections.emptyList();
-        return List.copyOf(worlds);
+        return getWorldSnapshot().entries();
     }
 
     // ── Multiplayer Loading, Live Ping & LAN Discovery ───────────────────────
@@ -162,7 +185,12 @@ public final class HabiTitleSubPanelData {
 
         int gen = serverGeneration.incrementAndGet();
         serversLoading = true;
-        lanServers.clear();
+        synchronized (serverListLock) {
+            if (!lanServers.isEmpty()) {
+                lanServers = List.of();
+                serverListVersion++;
+            }
+        }
         startLanDetection();
 
         Util.ioPool().execute(() -> {
@@ -182,8 +210,10 @@ public final class HabiTitleSubPanelData {
             }
             if (serverGeneration.get() != gen) return;
 
-            savedServers.clear();
-            savedServers.addAll(loaded);
+            synchronized (serverListLock) {
+                savedServers = List.copyOf(loaded);
+                serverListVersion++;
+            }
             serversLoading = false;
             serversLoadedOnce = true;
             asyncArrivalDirty = true;
@@ -276,8 +306,10 @@ public final class HabiTitleSubPanelData {
                         sd.motd = Component.literal("局域网联机世界");
                         updatedLan.add(new ServerEntry(sd, true));
                     }
-                    lanServers.clear();
-                    lanServers.addAll(updatedLan);
+                    synchronized (serverListLock) {
+                        lanServers = List.copyOf(updatedLan);
+                        serverListVersion++;
+                    }
                 }
             } catch (Throwable ignored) {
             }
@@ -343,8 +375,10 @@ public final class HabiTitleSubPanelData {
                             }
                         }
                     }
-                    worlds.clear();
-                    worlds.addAll(out);
+                    synchronized (worldListLock) {
+                        worlds = List.copyOf(out);
+                        worldListVersion++;
+                    }
                     worldsLoading = false;
                     worldsLoadedOnce = true;
                     asyncArrivalDirty = true;

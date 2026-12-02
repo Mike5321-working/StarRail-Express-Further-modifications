@@ -44,8 +44,9 @@ public final class SceneConfiguratorItem extends Item {
             return InteractionResult.SUCCESS;
         }
 
-        if (!serverPlayer.hasPermissions(2)) {
-            serverPlayer.sendSystemMessage(Component.literal("§c需要 OP2 权限才能使用移动场景配置器"));
+        if (!serverPlayer.hasPermissions(2)
+                || com.habitrain.core.api.menu.MenuGateApi.isBlocked(serverPlayer, serverPlayer.getServer())) {
+            serverPlayer.sendSystemMessage(Component.literal("§c需要 OP2 且通过菜单门控权限才能使用移动场景配置器"));
             return InteractionResult.FAIL;
         }
 
@@ -96,8 +97,9 @@ public final class SceneConfiguratorItem extends Item {
             return InteractionResultHolder.sidedSuccess(stack, level.isClientSide());
         }
 
-        if (!serverPlayer.hasPermissions(2)) {
-            serverPlayer.sendSystemMessage(Component.literal("§c需要 OP2 权限才能使用移动场景配置器"));
+        if (!serverPlayer.hasPermissions(2)
+                || com.habitrain.core.api.menu.MenuGateApi.isBlocked(serverPlayer, serverPlayer.getServer())) {
+            serverPlayer.sendSystemMessage(Component.literal("§c需要 OP2 且通过菜单门控权限才能使用移动场景配置器"));
             return InteractionResultHolder.fail(stack);
         }
 
@@ -159,7 +161,7 @@ public final class SceneConfiguratorItem extends Item {
         for (var entry : SceneAssetStore.getInstance().getAllDescriptors().entrySet()) {
             SceneAssetDescriptor mapDescriptor = entry.getValue();
             if (mapDescriptor == null || !mapDescriptor.isValid()) continue;
-            SceneTransferService.getInstance().authorizeAsset(player, entry.getKey(), mapDescriptor);
+            SceneTransferService.getInstance().authorizeAdminPreviewAsset(player, entry.getKey(), mapDescriptor);
             ServerPlayNetworking.send(player, new SceneAssetManifestS2C(entry.getKey(), mapDescriptor));
         }
 

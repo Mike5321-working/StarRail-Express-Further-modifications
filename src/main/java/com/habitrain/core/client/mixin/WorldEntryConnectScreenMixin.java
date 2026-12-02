@@ -1,5 +1,6 @@
 package com.habitrain.core.client.mixin;
 
+import com.habitrain.core.client.title.ConnectScreenAbortSync;
 import com.habitrain.core.client.title.HabiConnectScreenAbort;
 import com.habitrain.core.client.title.HabiKineticUiController;
 import com.habitrain.core.client.title.HabiWorldEntrySession;
@@ -52,16 +53,27 @@ public abstract class WorldEntryConnectScreenMixin extends Screen implements Hab
 
     @Override
     public void habitrain$abortConnect() {
-        this.aborted = true;
-        if (this.channelFuture != null) {
-            this.channelFuture.cancel(true);
-            this.channelFuture = null;
-        }
-        if (this.connection != null) {
-            this.connection.disconnect(ABORT_CONNECTION);
-        }
-        if (this.minecraft != null) {
-            this.minecraft.setScreen(this.parent);
-        }
+        ConnectScreenAbortSync.abort(
+                this,
+                () -> this.aborted = true,
+                () -> {
+                    ChannelFuture future = this.channelFuture;
+                    this.channelFuture = null;
+                    if (future != null) {
+                        future.cancel(true);
+                    }
+                },
+                () -> {
+                    Connection conn = this.connection;
+                    if (conn != null) {
+                        conn.disconnect(ABORT_CONNECTION);
+                    }
+                },
+                () -> {
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(this.parent);
+                    }
+                }
+        );
     }
 }

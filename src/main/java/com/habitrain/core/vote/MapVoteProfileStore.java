@@ -33,6 +33,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -218,6 +219,110 @@ public final class MapVoteProfileStore {
             if (preview != null) references.add(base.resolve(preview).normalize());
         }
         return new UploadContext(base, knownMap, java.util.Set.copyOf(references));
+    }
+
+    /** Result of staging an uploaded PNG into a unique non-live filename before server-thread commit. */
+    public record StagedPreview(boolean success, String message, String relativePath,
+                                @org.jetbrains.annotations.Nullable Path stagedFile, byte[] pngBytes) {
+        public static StagedPreview ok(String relativePath, Path stagedFile, byte[] pngBytes) {
+            return new StagedPreview(true, "", relativePath, stagedFile, pngBytes == null ? new byte[0] : pngBytes.clone());
+        }
+        public static StagedPreview error(String message) {
+            return new StagedPreview(false, message == null ? "" : message, "", null, new byte[0]);
+        }
+    }
+
+    /**
+     * Stages an uploaded PNG to a unique filename under {@code previews/} without touching any live
+     * preview file, {@code PREVIEW_CACHE}, or {@code maps.json}. Call {@link #commitStagedPreview}
+     * only after server-thread authorization and config persistence succeed, or
+     * {@link #discardStagedPreview} if rejected.
+     */
+    public static StagedPreview stageUploadedPreview(UploadContext context, String mapId, byte[] pngBytes) {
+        if (context == null || context.base() == null || mapId == null || mapId.isBlank()) {
+            return StagedPreview.error("未知的地图 ID");
+        }
+        if (!context.knownMap()) {
+            return StagedPreview.error("未知的地图 ID: " + mapId);
+        }
+        if (pngBytes == null || pngBytes.length <= 0
+                || pngBytes.length > MapVoteProfilePayload.MAX_PREVIEW_BYTES) {
+            return StagedPreview.error("图片超过 128 KiB 限制");
+        }
+        if (!isValidPng(pngBytes)) {
+            return StagedPreview.error("文件不是有效的 PNG 图片");
+        }
+        Path base = context.base();
+        Path previewDir = base.resolve(PREVIEW_DIR).normalize();
+        String token = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String fileName = escapeId(mapId) + "-" + token + ".png";
+        Path target = previewDir.resolve(fileName).normalize();
+        if (!target.startsWith(previewDir)) {
+            return StagedPreview.error("预览图路径无效");
+        }
+        Path temp = null;
+        try {
+            Path normalizedTarget = target.toAbsolutePath().normalize();
+            Path parent = normalizedTarget.getParent();
+            Files.createDirectories(parent);
+            temp = Files.createTempFile(parent, normalizedTarget.getFileName().toString() + ".", ".uploading");
+            Files.write(temp, pngBytes, StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+            try {
+                Files.move(temp, normalizedTarget, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(temp, normalizedTarget, StandardCopyOption.REPLACE_EXISTING);
+            }
+            temp = null;
+            return StagedPreview.ok(PREVIEW_DIR + "/" + fileName, normalizedTarget, pngBytes);
+        } catch (Exception e) {
+            LOGGER.error("[MapVoteProfileStore] failed to stage uploaded preview for '{}'", mapId, e);
+            return StagedPreview.error("服务器写入图片失败");
+        } finally {
+            if (temp != null) {
+                try { Files.deleteIfExists(temp); } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    /** Publishes a staged preview to in-memory caches, {@code maps.json}, and deletes the old unshared file. */
+    public static void commitStagedPreview(UploadContext context, String mapId,
+                                           StagedPreview staged, String previousPreviewPath) {
+        if (context == null || context.base() == null || staged == null || !staged.success()
+                || staged.stagedFile() == null) {
+            return;
+        }
+        Path normalizedTarget = staged.stagedFile().toAbsolutePath().normalize();
+        synchronized (IO_LOCK) {
+            cachedProfiles = null;
+            try {
+                long mtime = Files.isRegularFile(normalizedTarget)
+                        ? Files.getLastModifiedTime(normalizedTarget).toMillis() : System.currentTimeMillis();
+                PREVIEW_CACHE.put(normalizedTarget, new CachedPreview(mtime, staged.pngBytes().length, staged.pngBytes()));
+            } catch (IOException ignored) {
+                PREVIEW_CACHE.put(normalizedTarget, new CachedPreview(
+                        System.currentTimeMillis(), staged.pngBytes().length, staged.pngBytes()));
+            }
+            try {
+                pointIndexAtPreview(context.base(), mapId, staged.relativePath());
+            } catch (IOException indexError) {
+                LOGGER.warn("[MapVoteProfileStore] preview committed but maps.json update failed for '{}'",
+                        mapId, indexError);
+            }
+            deletePreviousPreviewIfUnshared(context.base(), mapId, previousPreviewPath,
+                    normalizedTarget, context.otherPreviews());
+        }
+    }
+
+    /** Deletes an uncommitted staged preview file without disturbing any live preview or cache. */
+    public static void discardStagedPreview(@org.jetbrains.annotations.Nullable StagedPreview staged) {
+        if (staged == null || staged.stagedFile() == null) return;
+        try {
+            Files.deleteIfExists(staged.stagedFile());
+        } catch (IOException e) {
+            LOGGER.warn("[MapVoteProfileStore] failed to discard staged preview {}", staged.stagedFile(), e);
+        }
     }
 
     public static UploadResult saveUploadedPreview(UploadContext context, String mapId,

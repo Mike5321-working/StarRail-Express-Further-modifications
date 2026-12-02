@@ -96,25 +96,70 @@ public final class HabiComponents implements EntityComponentInitializer, WorldCo
     }
 
     public static void clearAll(Player player) {
-        clearRoundComponents(player, true, true);
+        if (player != null) {
+            com.habitrain.core.game.sre.role.shop.AppleShopComponent.clearPlayerSnapshots(player.getUUID());
+            GreedComponent.clearPlayerSnapshots(player.getUUID());
+            WrathComponent.clearPlayerSnapshots(player.getUUID());
+            SlothComponent.clearPlayerSnapshots(player.getUUID());
+        }
+        clearRoundComponents(player, true, true, true, true, true, true);
     }
 
     /**
-     * JOIN：无条件清掉上一局/崩溃残留的局内 CCA，再按本局角色 init。
-     * 卖花女在对局进行中重连时保留已持久的 {@code stillTicks}/{@code rewarded}。
+     * JOIN：对局未运行时清掉上一局/崩溃残留的局内 CCA；
+     * 活跃对局同局重连时，优先按对局标识恢复贪婪、暴怒、懒惰（全员）、红苹果固定价、卖花女与色欲，
+     * 不再先清空再新建导致贪婪袋物品丢失或暴怒/懒惰/红苹果状态归零。
      */
     public static void clearLeftoverRoundStateOnJoin(Player player) {
         if (player == null) return;
-        boolean keepFlowerGirl = isActiveFlowerGirl(player);
-        clearRoundComponents(player, !keepFlowerGirl, false);
-        if (isActiveRound(player)) {
-            initCurrentRoundRole(player, keepFlowerGirl);
+        if (!isActiveRound(player)) {
+            clearRoundComponents(player, true, true, true, true, true, true);
+            return;
         }
+
+        boolean keepFlowerGirl = isActiveFlowerGirl(player);
+        boolean isGreed = HabiRoles.isHabiRole(player, SevenSins.GREED);
+        boolean isWrath = HabiRoles.isHabiRole(player, SevenSins.WRATH);
+        boolean isLust = HabiRoles.isHabiRole(player, SevenSins.LUST);
+
+        // 只清空不走同局恢复的组件（已退职的贪婪/暴怒在下方 retireRole 统一清理）
+        clearRoundComponents(player, !keepFlowerGirl, !isLust, false, false, false, false);
+
+        if (player instanceof net.minecraft.server.level.ServerPlayer sp
+                && sp.level() instanceof net.minecraft.server.level.ServerLevel level) {
+            String roundId = HabiRoundSession.currentRoundId(level);
+            try {
+                com.habitrain.core.game.sre.role.shop.AppleShopComponent.KEY.get(sp)
+                        .restoreOnReconnect(sp, roundId);
+            } catch (Throwable ignored) {}
+            try {
+                SlothComponent.KEY.get(sp).restoreOnReconnect(sp, roundId);
+            } catch (Throwable ignored) {}
+            if (isGreed) {
+                try { GreedComponent.KEY.get(sp).restoreOnReconnect(sp, roundId); } catch (Throwable ignored) {}
+            } else {
+                GreedComponent.retireRole(sp);
+            }
+            if (isWrath) {
+                try { WrathComponent.KEY.get(sp).restoreOnReconnect(sp, roundId); } catch (Throwable ignored) {}
+            } else {
+                WrathComponent.retireRole(sp);
+            }
+        } else {
+            if (!isGreed) GreedComponent.retireRole(player);
+            if (!isWrath) WrathComponent.retireRole(player);
+        }
+
+        initCurrentRoundRole(player, keepFlowerGirl, isGreed, isWrath);
     }
 
-    private static void clearRoundComponents(Player player, boolean includeFlowerGirl, boolean forceClearLust) {
+    private static void clearRoundComponents(Player player, boolean includeFlowerGirl, boolean forceClearLust,
+                                             boolean includeAppleShop, boolean includeWrath,
+                                             boolean includeGreed, boolean includeSloth) {
         if (player == null) return;
-        try { com.habitrain.core.game.sre.role.shop.AppleShopComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
+        if (includeAppleShop) {
+            try { com.habitrain.core.game.sre.role.shop.AppleShopComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
+        }
         try { CrimeScapegoatComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
         if (includeFlowerGirl) {
             try { FlowerGirlComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
@@ -123,14 +168,20 @@ public final class HabiComponents implements EntityComponentInitializer, WorldCo
         try { MimeKillerComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
         try { PrideComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
         try { EnvyComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
-        try { WrathComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
-        try { GreedComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
+        if (includeWrath) {
+            try { WrathComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
+        }
+        if (includeGreed) {
+            try { GreedComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
+        }
         try { GluttonyComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
         // Keep selection cooldown / revival deadline through same-round reconnects only if still Lust.
         if (forceClearLust || !isActiveRound(player) || !HabiRoles.isHabiRole(player, SevenSins.LUST)) {
             try { LustComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
         }
-        try { SlothComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
+        if (includeSloth) {
+            try { SlothComponent.KEY.get(player).clear(); } catch (Throwable ignored) {}
+        }
     }
 
     private static boolean isActiveRound(Player player) {
@@ -147,7 +198,8 @@ public final class HabiComponents implements EntityComponentInitializer, WorldCo
         return isActiveRound(player) && HabiRoles.isHabiRole(player, HabiRoles.FLOWER_GIRL);
     }
 
-    private static void initCurrentRoundRole(Player player, boolean skipFlowerGirl) {
+    private static void initCurrentRoundRole(Player player, boolean skipFlowerGirl,
+                                             boolean handledGreed, boolean handledWrath) {
         try {
             if (HabiRoles.isHabiRole(player, HabiRoles.CRIME_SCAPEGOAT)) {
                 CrimeScapegoatComponent.KEY.get(player).init();
@@ -173,11 +225,11 @@ public final class HabiComponents implements EntityComponentInitializer, WorldCo
                 EnvyComponent.KEY.get(player).init();
                 return;
             }
-            if (HabiRoles.isHabiRole(player, SevenSins.WRATH)) {
+            if (!handledWrath && HabiRoles.isHabiRole(player, SevenSins.WRATH)) {
                 WrathComponent.KEY.get(player).init();
                 return;
             }
-            if (HabiRoles.isHabiRole(player, SevenSins.GREED)) {
+            if (!handledGreed && HabiRoles.isHabiRole(player, SevenSins.GREED)) {
                 GreedComponent.KEY.get(player).init();
                 return;
             }
@@ -191,9 +243,7 @@ public final class HabiComponents implements EntityComponentInitializer, WorldCo
                 }
                 return;
             }
-            if (HabiRoles.isHabiRole(player, SevenSins.SLOTH)) {
-                SlothComponent.KEY.get(player).init();
-            }
+            // SlothComponent is already restored (or cleared if absent) for every player above.
         } catch (Exception e) {
             HabiTrainCore.LOGGER.debug("role CCA init on JOIN skipped", e);
         }

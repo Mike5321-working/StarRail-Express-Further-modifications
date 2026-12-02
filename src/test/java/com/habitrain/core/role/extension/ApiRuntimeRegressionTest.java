@@ -213,6 +213,253 @@ class ApiRuntimeRegressionTest {
         assertEquals(definitionHash(renamed), definitionHash(renamed.copy()));
     }
 
+    @Test void repairModePendingRestorePersistsInventoryExtraSlotsAndGameModeAcrossRestart() throws Exception {
+        var registries = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+        var tempWorld = java.nio.file.Files.createTempDirectory("habitrain-repair-persist-test");
+        UUID playerId = UUID.randomUUID();
+        try {
+            ItemStack sword = new ItemStack(Items.DIAMOND_SWORD);
+            sword.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                    net.minecraft.network.chat.Component.literal("Repairer Keepsake"));
+            ItemStack helmet = new ItemStack(Items.IRON_HELMET);
+            ItemStack shield = new ItemStack(Items.SHIELD);
+            ItemStack extra = new ItemStack(Items.COMPASS, 2);
+            ItemStack carried = new ItemStack(Items.GOLD_INGOT, 3);
+            var effect = new net.minecraft.world.effect.MobEffectInstance(
+                    net.minecraft.world.effect.MobEffects.NIGHT_VISION, 200, 1);
+
+            var items = new ArrayList<ItemStack>(java.util.Collections.nCopies(36, ItemStack.EMPTY));
+            items.set(4, sword);
+            var armor = new ArrayList<ItemStack>(java.util.Collections.nCopies(4, ItemStack.EMPTY));
+            armor.set(3, helmet);
+            var offhand = new ArrayList<ItemStack>(List.of(shield));
+            var extraSlots = Map.of(ResourceLocation.parse("habitrain_core:badge"), extra);
+
+            // Construct via reflection (package-private inside RepairModeManager) to test real disk round-trip
+            var snapCtor = Class.forName("com.habitrain.core.game.sre.mode.RepairModeManager$InventorySnapshot")
+                    .getDeclaredConstructor(List.class, List.class, List.class, Map.class, ItemStack.class, List.class);
+            snapCtor.setAccessible(true);
+            Object snapshot = snapCtor.newInstance(items, armor, offhand, extraSlots, carried, List.of(effect));
+
+            var recClass = Class.forName("com.habitrain.core.game.sre.mode.RepairModeManager$PendingRestoreRecord");
+            var recCtor = recClass.getDeclaredConstructor(net.minecraft.world.level.GameType.class, boolean.class, snapshot.getClass());
+            recCtor.setAccessible(true);
+            Object record = recCtor.newInstance(net.minecraft.world.level.GameType.SURVIVAL, true, snapshot);
+
+            var bind = com.habitrain.core.game.sre.mode.RepairModeManager.class
+                    .getDeclaredMethod("bindWorldStore", java.nio.file.Path.class, net.minecraft.core.HolderLookup.Provider.class);
+            bind.setAccessible(true);
+            var put = com.habitrain.core.game.sre.mode.RepairModeManager.class
+                    .getDeclaredMethod("putPendingRestoreForTest", UUID.class, recClass);
+            put.setAccessible(true);
+            var clearMem = com.habitrain.core.game.sre.mode.RepairModeManager.class
+                    .getDeclaredMethod("clearPendingInMemoryForTest");
+            clearMem.setAccessible(true);
+            var peek = com.habitrain.core.game.sre.mode.RepairModeManager.class
+                    .getDeclaredMethod("peekPendingRestoreForTest", UUID.class);
+            peek.setAccessible(true);
+
+            // 1. Bind world, save pending restore, simulate server stop clearing memory
+            bind.invoke(null, tempWorld, registries);
+            put.invoke(null, playerId, record);
+            clearMem.invoke(null);
+            assertNull(peek.invoke(null, playerId));
+
+            // 2. Simulate server restart reloading persisted restores from world directory
+            bind.invoke(null, tempWorld, registries);
+            Object reloaded = peek.invoke(null, playerId);
+            assertNotNull(reloaded, "persisted repair snapshot must survive server restart");
+
+            var priorField = recClass.getDeclaredField("priorGameType");
+            priorField.setAccessible(true);
+            assertEquals(net.minecraft.world.level.GameType.SURVIVAL, priorField.get(reloaded));
+            var revokeField = recClass.getDeclaredField("needsCreativeRevoke");
+            revokeField.setAccessible(true);
+            assertEquals(true, revokeField.get(reloaded));
+
+            var snapField = recClass.getDeclaredField("inventorySnapshot");
+            snapField.setAccessible(true);
+            Object reloadedSnap = snapField.get(reloaded);
+            assertNotNull(reloadedSnap);
+
+            var itemsField = reloadedSnap.getClass().getDeclaredField("items");
+            itemsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<ItemStack> reloadedItems = (List<ItemStack>) itemsField.get(reloadedSnap);
+            assertEquals("Repairer Keepsake", reloadedItems.get(4).getHoverName().getString());
+
+            var extraField = reloadedSnap.getClass().getDeclaredField("extraSlots");
+            extraField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<ResourceLocation, ItemStack> reloadedExtra = (Map<ResourceLocation, ItemStack>) extraField.get(reloadedSnap);
+            assertEquals(2, reloadedExtra.get(ResourceLocation.parse("habitrain_core:badge")).getCount());
+
+            var carriedField = reloadedSnap.getClass().getDeclaredField("carried");
+            carriedField.setAccessible(true);
+            assertEquals(3, ((ItemStack) carriedField.get(reloadedSnap)).getCount());
+
+            var effectsField = reloadedSnap.getClass().getDeclaredField("effects");
+            effectsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<net.minecraft.world.effect.MobEffectInstance> reloadedEffects =
+                    (List<net.minecraft.world.effect.MobEffectInstance>) effectsField.get(reloadedSnap);
+            assertEquals(1, reloadedEffects.size());
+            assertEquals(1, reloadedEffects.getFirst().getAmplifier());
+
+            bind.invoke(null, null, null);
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tempWorld)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test void throwingModeGetIdAfterRegistrationDoesNotLeakReservationOrSkipCleanup() throws Exception {
+        ServerLevel level = allocate(ServerLevel.class);
+        var dimField = Level.class.getDeclaredField("dimension");
+        dimField.setAccessible(true);
+        dimField.set(level, Level.OVERWORLD);
+
+        var throwOnGetId = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var throwOnPreStart = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var cleanupCalls = new AtomicInteger();
+        var endCalls = new AtomicInteger();
+
+        GameMode flaky = new GameMode() {
+            @Override public String getId() {
+                if (throwOnGetId.get()) {
+                    throw new IllegalStateException("flaky getId");
+                }
+                return "test_mod:flaky_id_mode";
+            }
+            @Override public String getDisplayName() { return "Flaky"; }
+            @Override public List<TaskCategory> getTaskCategories() { return List.of(); }
+            @Override public boolean isActive(ServerLevel lvl) { return false; }
+            @Override public void onPreStart(ServerLevel lvl) {
+                if (throwOnPreStart.get()) throw new IllegalStateException("prestart failed");
+            }
+            @Override public void onEnd(ServerLevel lvl, WinResult r) { endCalls.incrementAndGet(); }
+            @Override public void onCleanup(ServerLevel lvl) { cleanupCalls.incrementAndGet(); }
+        };
+
+        com.habitrain.core.game.sre.match.ServerMatchContext.GATE.reset();
+        var spiBridgeField = com.habitrain.core.api.spi.CoreSpi.class.getDeclaredField("sreRuntime");
+        spiBridgeField.setAccessible(true);
+        Object prevBridge = spiBridgeField.get(null);
+        com.habitrain.core.api.spi.SreRuntimeBridge testBridge = new com.habitrain.core.api.spi.SreRuntimeBridge() {
+            @Override public boolean startNativeMode(GameMode mode, ServerLevel lvl) { return false; }
+            @Override public boolean reserveMatch(ServerLevel lvl) {
+                return com.habitrain.core.game.sre.match.ServerMatchContext.GATE.start(
+                        lvl.dimension().location().toString());
+            }
+            @Override public void releaseMatch(ServerLevel lvl) {
+                com.habitrain.core.game.sre.match.ServerMatchContext.GATE.release(
+                        lvl.dimension().location().toString());
+            }
+            @Override public void matchStarted(ServerLevel lvl) {
+                com.habitrain.core.game.sre.match.ServerMatchContext.GATE.transition(
+                        lvl.dimension().location().toString(),
+                        com.habitrain.core.game.sre.match.SingleMatchGate.Phase.RUNNING);
+            }
+            @Override public boolean isSreGameBlocking(ServerLevel lvl) { return false; }
+            @Override public Optional<GameMode> resolveActiveForPlayer(net.minecraft.server.level.ServerPlayer p) { return Optional.empty(); }
+            @Override public com.habitrain.core.api.match.MatchPhase matchPhase(Level lvl) { return com.habitrain.core.api.match.MatchPhase.UNKNOWN; }
+            @Override public String matchModeId(ServerLevel lvl) { return ""; }
+        };
+        spiBridgeField.set(null, testBridge);
+
+        String uniqueModeId = "flaky_id_mode_" + UUID.randomUUID().toString().replace("-", "");
+        String fullId = "test_mod:" + uniqueModeId;
+        GameModeRegistry.register("test_mod", uniqueModeId, flaky);
+
+        try {
+            throwOnGetId.set(true);
+
+            // Case 1: start fails during onPreStart while getId() throws -> reservation must be released & cleanup run
+            throwOnPreStart.set(true);
+            assertThrows(IllegalStateException.class, () -> GameModeRegistry.start(fullId, level));
+            assertFalse(GameModeRegistry.hasExplicitActiveMode(level));
+            assertEquals(1, cleanupCalls.get());
+            assertEquals(com.habitrain.core.game.sre.match.SingleMatchGate.Phase.LOBBY,
+                    com.habitrain.core.game.sre.match.ServerMatchContext.GATE.snapshot().phase());
+
+            // Case 2: normal start and stop while getId() throws -> onEnd, onCleanup, and releaseMatch all execute
+            throwOnPreStart.set(false);
+            GameModeRegistry.start(fullId, level);
+            assertTrue(GameModeRegistry.hasExplicitActiveMode(level));
+
+            GameModeRegistry.stop(level, WinResult.forceEnd("done"));
+            assertFalse(GameModeRegistry.hasExplicitActiveMode(level));
+            assertEquals(1, endCalls.get());
+            assertEquals(2, cleanupCalls.get());
+            assertEquals(com.habitrain.core.game.sre.match.SingleMatchGate.Phase.LOBBY,
+                    com.habitrain.core.game.sre.match.ServerMatchContext.GATE.snapshot().phase());
+
+            // Case 3: subsequent match can start immediately
+            GameModeRegistry.start(fullId, level);
+            assertTrue(GameModeRegistry.hasExplicitActiveMode(level));
+            GameModeRegistry.stop(level);
+            assertEquals(com.habitrain.core.game.sre.match.SingleMatchGate.Phase.LOBBY,
+                    com.habitrain.core.game.sre.match.ServerMatchContext.GATE.snapshot().phase());
+        } finally {
+            spiBridgeField.set(null, prevBridge);
+            com.habitrain.core.game.sre.match.ServerMatchContext.GATE.reset();
+        }
+    }
+
+    @Test void offlinePendingTaskReclaimPersistsAcrossRestartAndOnlyReclaimsUnfinishedTaskItems() throws Exception {
+        java.nio.file.Path tempWorld = java.nio.file.Files.createTempDirectory("habitrain-task-reclaim-");
+        TaskManager mgr = TaskManager.getInstance();
+        try {
+            mgr.clearAll();
+            mgr.bindWorldStore(tempWorld);
+
+            Player player = player();
+            UUID playerId = player.getUUID();
+            TaskDefinition unfinishedDef = new TaskDefinition.Builder("audit_mod", "unfinished_reclaim_task").build();
+            TaskDefinition completedDef = new TaskDefinition.Builder("audit_mod", "completed_keep_task").build();
+            TaskInstance unfinished = new TaskInstance(unfinishedDef);
+            TaskInstance completed = new TaskInstance(completedDef);
+
+            // Grant an item for the unfinished task, an item for a completed task, and an ordinary item
+            ItemStack unfinishedItem = new ItemStack(Items.PAPER);
+            ItemReclaimHelper.tagGrantedItem(unfinishedItem, player, unfinished);
+            ItemStack completedItem = new ItemStack(Items.BOOK);
+            ItemReclaimHelper.tagGrantedItem(completedItem, player, completed);
+            ItemStack personalItem = new ItemStack(Items.APPLE);
+            player.getInventory().setItem(0, unfinishedItem);
+            player.getInventory().setItem(1, completedItem);
+            player.getInventory().setItem(2, personalItem);
+
+            // Player goes offline before round ends -> endAllActiveTasks(null) enqueues pending reclaim & saves to disk
+            mgr.setActiveTask(playerId, unfinished);
+            mgr.endAllActiveTasks(null);
+
+            // Simulate full server shutdown (clearAll flushes & wipes memory) and restart (bindWorldStore reloads from disk)
+            mgr.clearAll();
+            mgr.bindWorldStore(tempWorld);
+
+            // Player logs back in after restart -> flushPendingReclaim reclaims ONLY unfinished task's item!
+            mgr.flushPendingReclaim(player);
+            assertTrue(player.getInventory().getItem(0).isEmpty(),
+                    "unfinished task item must be reclaimed after server restart");
+            assertEquals(Items.BOOK, player.getInventory().getItem(1).getItem(),
+                    "completed task item must not be reclaimed");
+            assertEquals(Items.APPLE, player.getInventory().getItem(2).getItem(),
+                    "personal item must not be reclaimed");
+        } finally {
+            mgr.clearAll();
+            try (var walk = java.nio.file.Files.walk(tempWorld)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
     private static String definitionHash(ItemStack item) throws Exception {
         var key = RoleKey.of("audit_provider", "hash_template");
         var definition = com.habitrain.core.api.role.v2.definition.RoleDefinition.builder(key)

@@ -144,7 +144,7 @@ public final class RoleRuntimeOverlayApplier {
 
     private static SRERole materialize(SRERole role, RoleBaseline baseline, CompiledModifyOverlay overlay) {
         applyRoleFields(role, baseline, overlay);
-        linkRelations(role, overlay);
+        linkRelations(role, baseline, overlay);
         replaceSkills(role.identifier(), overlay);
         RoleOverlayAccessor.set(role, overlay);
         return role;
@@ -193,13 +193,20 @@ public final class RoleRuntimeOverlayApplier {
         }
         for (var er : snapshot.effectiveRoles()) {
             CompiledModifyOverlay overlay = er.modifyOverlay();
-            if (overlay == null || !overlay.hasRelationKeys()) {
+            SRERole role = er.role();
+            if (overlay == null || role == null) {
+                continue;
+            }
+            boolean hasExistingRelations = !role.occupationRoles.isEmpty()
+                    || !role.opposingRoles.isEmpty()
+                    || !role.relatedRoles.isEmpty();
+            if (!overlay.hasRelationKeys() && !hasExistingRelations) {
                 continue;
             }
             RoleRelationProfile profile = new RoleRelationProfile(
                     overlay.occupationKeys(), overlay.opposingKeys(), overlay.relatedKeys(),
                     overlay.opposingTwoWay());
-            RoleBaselineStore.captureRelationGraph(er.role(), profile, resolver);
+            RoleBaselineStore.captureRelationGraph(role, profile, resolver);
         }
     }
 
@@ -286,55 +293,12 @@ public final class RoleRuntimeOverlayApplier {
         role.setHiddenForRoleRotation(overlay.hiddenForRotation());
         role.setOccupiedRoleCount(overlay.occupiedRoleCount());
         role.setSpecialMapRole(overlay.specialMapRole());
-        applyComputedProviders(role, overlay);
+        // Static/functional patches (colorProvider, flagsPatch, spawnInfoPatch) were already folded
+        // once in priority order by RoleExtensionCompiler into the compiled scalar fields above;
+        // do not re-invoke them here or earlier functional patches would clobber later scalar overrides.
     }
 
-    private static void applyComputedProviders(SRERole role, CompiledModifyOverlay overlay) {
-        if (overlay.colorProvider() != null) {
-            try {
-                role.setColor(overlay.colorProvider().getColor(role, null));
-            } catch (Throwable t) {
-                LOGGER.warn("Failed to apply v2 colorProvider for {}: {}", role.identifier(), t.toString());
-            }
-        }
-        if (overlay.flagsPatch() != null) {
-            try {
-                com.habitrain.core.api.role.v2.patch.FlagsPatch.MutableFlagsPatch out =
-                        new com.habitrain.core.api.role.v2.patch.FlagsPatch.MutableFlagsPatch();
-                overlay.flagsPatch().apply(role, null, out);
-                if (out.isInnocent != null) role.setInnocent(out.isInnocent);
-                if (out.canUseKiller != null) role.setCanUseKiller(out.canUseKiller);
-                if (out.isVigilanteTeam != null) role.setVigilanteTeam(out.isVigilanteTeam);
-                if (out.isNeutralForKiller != null) role.setNeutralForKiller(out.isNeutralForKiller);
-                if (out.isNeutralForInnocent != null) role.setNeutralForInnocent(out.isNeutralForInnocent);
-                if (out.isNeutrals != null) {
-                    role.setNeutrals(out.isNeutrals);
-                } else {
-                    role.setNeutrals(overlay.neutral());
-                }
-                if (out.canUseInstinct != null) role.setCanUseInstinct(out.canUseInstinct);
-                if (out.instinctNightVision != null) role.setInstinctNightVision(out.instinctNightVision);
-                if (out.canSeeTeammateKiller != null) role.setCanSeeTeammateKillerRole(out.canSeeTeammateKiller);
-            } catch (Throwable t) {
-                LOGGER.warn("Failed to apply v2 flagsPatch for {}: {}", role.identifier(), t.toString());
-            }
-        }
-        if (overlay.spawnInfoPatch() != null) {
-            try {
-                com.habitrain.core.api.role.v2.patch.SpawnInfoPatch.MutableSpawnInfoPatch out =
-                        new com.habitrain.core.api.role.v2.patch.SpawnInfoPatch.MutableSpawnInfoPatch();
-                overlay.spawnInfoPatch().apply(role, null, out);
-                if (out.defaultMax != null) role.setDefaultMax(out.defaultMax);
-                if (out.defaultEnableChance != null) role.setDefaultEnableChance(out.defaultEnableChance);
-                if (out.defaultEnableNeededPlayerCount != null) role.setDefaultEnableNeededPlayerCount(out.defaultEnableNeededPlayerCount);
-                if (out.defaultEnableMaxPlayerCount != null) role.setDefaultEnableMaxPlayerCount(out.defaultEnableMaxPlayerCount);
-            } catch (Throwable t) {
-                LOGGER.warn("Failed to apply v2 spawnInfoPatch for {}: {}", role.identifier(), t.toString());
-            }
-        }
-    }
-
-    private static void linkRelations(SRERole role, CompiledModifyOverlay overlay) {
+    private static void linkRelations(SRERole role, @Nullable RoleBaseline baseline, CompiledModifyOverlay overlay) {
         Function<RoleKey, SRERole> resolver = relationResolver;
         if (resolver == null) {
             return;
@@ -344,7 +308,7 @@ public final class RoleRuntimeOverlayApplier {
                 overlay.opposingTwoWay());
         RoleBaselineStore.captureRelationGraph(role, profile, resolver);
         try {
-            RoleExtensionCompiler.linkRelations(role, profile, resolver);
+            RoleExtensionCompiler.syncModifiedRelations(role, baseline, profile, resolver);
         } catch (RuntimeException e) {
             LOGGER.warn("Failed to link MODIFY relations for {}: {}", role.identifier(), e.toString());
         }

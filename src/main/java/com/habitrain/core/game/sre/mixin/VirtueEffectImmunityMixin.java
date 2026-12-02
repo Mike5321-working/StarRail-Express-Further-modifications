@@ -20,7 +20,7 @@ public abstract class VirtueEffectImmunityMixin {
                                                   CallbackInfoReturnable<Boolean> cir) {
         if (!((Object) this instanceof ServerPlayer player) || effect == null) return;
         var holder = effect.getEffect();
-        if (GluttonyComponent.isOrdinaryDebuff(holder) && GluttonyComponent.isGluttony(player)) {
+        if (GluttonyComponent.isOrdinaryDebuff(effect) && GluttonyComponent.isGluttony(player)) {
             cir.setReturnValue(false);
             return;
         }

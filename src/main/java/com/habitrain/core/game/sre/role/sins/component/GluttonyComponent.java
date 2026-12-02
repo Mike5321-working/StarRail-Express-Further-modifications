@@ -79,19 +79,7 @@ public final class GluttonyComponent implements RoleComponent, ServerTickingComp
      * Registry path fragments that must never be force-cleared
      * (betel / psycho / curse / custom filters / mod effects).
      */
-    public static final List<String> NEVER_CLEAR_PATH_FRAGMENTS = List.of(
-            "betel",
-            "psycho",
-            "curse",
-            "filter",
-            "addiction",
-            "withdrawal",
-            "habitrain",
-            "noelles",
-            "starrail",
-            "sre",
-            "custom"
-    );
+    public static final List<String> NEVER_CLEAR_PATH_FRAGMENTS = GluttonyDebuffPolicy.NEVER_CLEAR_PATH_FRAGMENTS;
 
     private final Player player;
     /** effect registry id → amplifier + remaining ticks for this round */
@@ -296,9 +284,7 @@ public final class GluttonyComponent implements RoleComponent, ServerTickingComp
         for (Holder<MobEffect> debuff : CLEARABLE_DEBUFFS) {
             MobEffectInstance active = self.getEffect(debuff);
             if (active == null) continue;
-            if (isDenied(effectId(debuff))) continue;
-            // Preserve hard root/stun control effects (e.g. Mime Killer amplifier 127).
-            if (debuff.equals(MobEffects.MOVEMENT_SLOWDOWN) && active.getAmplifier() >= 100) {
+            if (!isOrdinaryDebuff(active)) {
                 continue;
             }
             self.removeEffect(debuff);
@@ -313,13 +299,7 @@ public final class GluttonyComponent implements RoleComponent, ServerTickingComp
     }
 
     public static boolean isDenied(@Nullable ResourceLocation id) {
-        if (id == null) return false;
-        String path = id.getPath().toLowerCase(Locale.ROOT);
-        String full = id.toString().toLowerCase(Locale.ROOT);
-        for (String frag : NEVER_CLEAR_PATH_FRAGMENTS) {
-            if (path.contains(frag) || full.contains(frag)) return true;
-        }
-        return false;
+        return GluttonyDebuffPolicy.isDenied(id);
     }
 
     private static @Nullable ResourceLocation effectId(Holder<MobEffect> holder) {
@@ -425,8 +405,30 @@ public final class GluttonyComponent implements RoleComponent, ServerTickingComp
         }
     }
 
+    public static boolean isOrdinaryDebuff(@Nullable MobEffectInstance effect) {
+        if (effect == null) return false;
+        Holder<MobEffect> holder = effect.getEffect();
+        if (holder == null) return false;
+        boolean isSlowness = holder.equals(MobEffects.MOVEMENT_SLOWDOWN)
+                || holder.value() == MobEffects.MOVEMENT_SLOWDOWN.value();
+        return GluttonyDebuffPolicy.shouldImmunityBlockOrScrub(
+                isClearableVanilla(holder),
+                isSlowness,
+                effect.getAmplifier(),
+                effectId(holder)
+        );
+    }
+
     public static boolean isOrdinaryDebuff(Holder<MobEffect> holder) {
-        return holder != null && isClearableVanilla(holder);
+        if (holder == null) return false;
+        boolean isSlowness = holder.equals(MobEffects.MOVEMENT_SLOWDOWN)
+                || holder.value() == MobEffects.MOVEMENT_SLOWDOWN.value();
+        return GluttonyDebuffPolicy.shouldImmunityBlockOrScrub(
+                isClearableVanilla(holder),
+                isSlowness,
+                0,
+                effectId(holder)
+        );
     }
 
     private static int maxAmplifier(Holder<MobEffect> effect) {

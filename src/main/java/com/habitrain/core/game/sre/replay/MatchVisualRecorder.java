@@ -23,10 +23,29 @@ import java.util.function.Supplier;
 import static com.habitrain.core.network.replay.VisualTape.*;
 
 final class MatchVisualRecorder {
+    static final int MAX_FRAME_UPDATES_PER_TICK = 8;
+
+    private static final class PendingFrame {
+        final int tick;
+        byte[] camera;
+        byte[] hud;
+        byte[] outlines;
+        int updates;
+
+        PendingFrame(int tick) {
+            this.tick = tick;
+        }
+
+        boolean hasData() {
+            return camera != null || hud != null || outlines != null;
+        }
+    }
+
     final Builder tape = new Builder();
     final WorldEntityRecorder entities;
     private final Set<UUID> contributors = new HashSet<>();
-    private final Map<UUID, Integer> lastFrames = new HashMap<>();
+    private final Set<UUID> activeViews = new HashSet<>();
+    private final Map<UUID, PendingFrame> pendingFrames = new HashMap<>();
     private final Map<UUID,byte[]> bodies = new HashMap<>();
     private final BodyBuffer bodyBuffer = new BodyBuffer();
     private final Map<UUID,CorpseAppearance> corpses = new HashMap<>();
@@ -45,6 +64,7 @@ final class MatchVisualRecorder {
     MatchVisualRecorder(UUID round, SceneBounds bounds) { this.round = round; this.bounds = bounds; this.entities=new WorldEntityRecorder(tape,bounds); }
 
     void clock(ServerLevel level, int tick) {
+        flushPendingFramesBefore(tick);
         var clock = SREGameTimeComponent.KEY.get(level);
         long day = level.getDayTime(), game = level.getGameTime();
         int flags = (clock.isTimeFrozen() ? 1 : 0) | (level.getGameRules().getBoolean(GameRules.RULE_DAYLIGHT) ? 2 : 0);
@@ -75,7 +95,7 @@ final class MatchVisualRecorder {
     void body(ServerPlayer player, int tick) {
         UUID id = player.getUUID();
         if (!tape.writable(id)) { tape.closeLimited(id, tick); return; }
-        if (tick%2 == 0 && (player.isSpectator() || !contributors.contains(id) || !lastFrames.containsKey(id))) {
+        if (tick%2 == 0 && (player.isSpectator() || !contributors.contains(id) || !activeViews.contains(id))) {
             var camera = player.getCamera(); var eye = camera.getEyePosition();
             var sample = new VisualFrames.Camera(eye.x,eye.y,eye.z,camera.getYRot(),camera.getXRot(),70,player.isSpectator(),false).encode();
             if (!Arrays.equals(sample,fallbackCameras.get(id))) { fallbackCameras.put(id,sample); tape.append(id,tick,SERVER_CAMERA,sample); }
@@ -134,26 +154,125 @@ final class MatchVisualRecorder {
         }
     }
     void leave(ServerPlayer player, int tick) {
-        if (!contributors.remove(player.getUUID())) return;
-        lastFrames.remove(player.getUUID()); tape.append(player.getUUID(), tick, END_VIEW, new byte[0]);
+        UUID id = player.getUUID();
+        if (!contributors.remove(id)) return;
+        flushPendingFrame(id);
+        activeViews.remove(id);
+        tape.append(id, tick, END_VIEW, new byte[0]);
         if (ServerPlayNetworking.canSend(player, VisualPackets.Session.TYPE)) ServerPlayNetworking.send(player, new VisualPackets.Session(round, false));
     }
+
     void stop(ServerLevel level, int tick) {
+        flushAllPendingFrames();
         for (var player : level.players()) if (contributors.contains(player.getUUID()) && ServerPlayNetworking.canSend(player, VisualPackets.Session.TYPE)) ServerPlayNetworking.send(player, new VisualPackets.Session(round, false));
         contributors.clear();
     }
+
     void frame(ServerPlayer player, int tick, VisualPackets.Frame frame) {
         var id = player.getUUID();
-        if (!round.equals(frame.round()) || !contributors.contains(id)) return;
-        if (!tape.writable(id)) { tape.closeLimited(id, tick); return; }
-        if (frame.camera().length == 0 && frame.hud().length == 0 && frame.outlines().length == 0) {
-            if (lastFrames.remove(id) != null) tape.append(id,tick,END_VIEW,new byte[0]);
+        if (!contributors.contains(id)) return;
+        recordFrame(id, tick, frame);
+    }
+
+    /**
+     * Merges multiple client visual delta packets arriving within the same server tick field-by-field
+     * (latest valid camera / HUD / outlines wins within the per-player per-tick cap) and honors
+     * {@code END_VIEW} ordering cleanly. Package-private for direct unit testing.
+     */
+    void recordFrame(UUID id, int tick, VisualPackets.Frame frame) {
+        if (id == null || frame == null || !round.equals(frame.round())) return;
+        if (!tape.writable(id)) {
+            pendingFrames.remove(id);
+            tape.closeLimited(id, tick);
             return;
         }
-        if (Objects.equals(lastFrames.put(id, tick), tick)) return;
-        if (frame.camera().length > 0 && VisualFrames.validCamera(frame.camera())) tape.append(id, tick, CAMERA, frame.camera());
-        if (frame.hud().length > 0 && VisualFrames.validHud(frame.hud())) tape.append(id, tick, HUD, frame.hud());
-        if (frame.outlines().length >= 2 && frame.outlines().length == 2 + 20 * ((frame.outlines()[0]&255)*256+(frame.outlines()[1]&255))) tape.append(id,tick,OUTLINES,frame.outlines());
+        PendingFrame pending = pendingFrames.get(id);
+        if (pending != null && pending.tick != tick) {
+            flushPendingFrame(id);
+            pending = null;
+        }
+        boolean empty = frame.camera().length == 0 && frame.hud().length == 0 && frame.outlines().length == 0;
+        if (empty) {
+            // Preserve intra-tick ordering: commit any staged delta before END_VIEW.
+            if (pending != null) {
+                flushPendingFrame(id);
+            }
+            if (activeViews.remove(id)) {
+                tape.append(id, tick, END_VIEW, new byte[0]);
+            }
+            return;
+        }
+        if (pending == null) {
+            pending = new PendingFrame(tick);
+            pendingFrames.put(id, pending);
+        }
+        if (pending.updates >= MAX_FRAME_UPDATES_PER_TICK) {
+            return;
+        }
+        boolean acceptedAny = false;
+        if (frame.camera().length > 0 && VisualFrames.validCamera(frame.camera())) {
+            pending.camera = frame.camera();
+            acceptedAny = true;
+        }
+        if (frame.hud().length > 0 && VisualFrames.validHud(frame.hud())) {
+            pending.hud = frame.hud();
+            acceptedAny = true;
+        }
+        if (validOutlines(frame.outlines())) {
+            pending.outlines = frame.outlines();
+            acceptedAny = true;
+        }
+        if (acceptedAny) {
+            pending.updates++;
+            activeViews.add(id);
+        } else if (!pending.hasData()) {
+            pendingFrames.remove(id, pending);
+        }
+    }
+
+    private static boolean validOutlines(byte[] outlines) {
+        return outlines.length >= 2
+                && outlines.length == 2 + 20 * ((outlines[0] & 255) * 256 + (outlines[1] & 255));
+    }
+
+    void flushPendingFramesBefore(int currentTick) {
+        if (pendingFrames.isEmpty()) return;
+        var it = pendingFrames.entrySet().iterator();
+        while (it.hasNext()) {
+            var entry = it.next();
+            if (entry.getValue().tick < currentTick) {
+                PendingFrame pending = entry.getValue();
+                it.remove();
+                emitPending(entry.getKey(), pending);
+            }
+        }
+    }
+
+    void flushAllPendingFrames() {
+        if (pendingFrames.isEmpty()) return;
+        var entries = new ArrayList<>(pendingFrames.entrySet());
+        pendingFrames.clear();
+        for (var entry : entries) {
+            emitPending(entry.getKey(), entry.getValue());
+        }
+    }
+
+    private void flushPendingFrame(UUID id) {
+        PendingFrame pending = pendingFrames.remove(id);
+        if (pending != null) {
+            emitPending(id, pending);
+        }
+    }
+
+    private void emitPending(UUID id, PendingFrame pending) {
+        if (!pending.hasData()) return;
+        if (!tape.writable(id)) {
+            tape.closeLimited(id, pending.tick);
+            return;
+        }
+        if (pending.camera != null) tape.append(id, pending.tick, CAMERA, pending.camera);
+        if (pending.hud != null) tape.append(id, pending.tick, HUD, pending.hud);
+        if (pending.outlines != null) tape.append(id, pending.tick, OUTLINES, pending.outlines);
     }
     void initial(LevelChunk chunk, int section, int tick) {
         for (var entry : chunk.getBlockEntities().entrySet()) {

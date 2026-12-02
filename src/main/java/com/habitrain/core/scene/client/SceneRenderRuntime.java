@@ -64,8 +64,11 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
     private SceneMeshSet preparedMeshSet = null;
     private volatile String preparedAssetHash = "";
     private volatile String preparingAssetHash = "";
-    private CompletableFuture<Boolean> preparingFuture = null;
-    private CompletableFuture<SceneMeshBuilder.MeshBuildResult> preparingBuildFuture = null;
+    /** Per-hash primary build ownership so active display & vote prefetch never cancel each other on reload. */
+    private final Map<String, CompletableFuture<Boolean>> preparingFuturesByHash = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<SceneMeshBuilder.MeshBuildResult>> preparingBuildsByHash = new ConcurrentHashMap<>();
+    /** Package-private test hook replacing asset fetch + mesh build in headless unit tests. */
+    private volatile java.util.function.Function<SceneAssetDescriptor, CompletableFuture<SceneMeshBuilder.MeshBuildResult>> primaryBuildLauncher;
     private final ScenePrefetchWaiters primaryPrefetchWaiters =
             new ScenePrefetchWaiters(SceneRenderRuntime::reportPrefetchResult);
     private final Map<String, SceneAssetDescriptor> manifestsByHash = new ConcurrentHashMap<>();
@@ -221,7 +224,9 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
         }
         if (descriptor == null || !descriptor.isValid()) return;
         // 本地还没有这一版时问一句有没有增量补丁；有也不影响下面的正常流程。
-        SceneAssetCache.getInstance().considerDeltaProbe(mapKey, descriptor, serverProtocolVersion);
+        if (primaryBuildLauncher == null) {
+            SceneAssetCache.getInstance().considerDeltaProbe(mapKey, descriptor, serverProtocolVersion);
+        }
         manifestsByHash.put(descriptor.sha256(), descriptor);
         if (mapKey != null && !mapKey.isBlank()) {
             manifestsByMap.put(mapKey, descriptor);
@@ -583,6 +588,7 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
         addIfPresent(hashes, loadedAssetHash);
         addIfPresent(hashes, preparedAssetHash);
         addIfPresent(hashes, preparingAssetHash);
+        hashes.addAll(preparingFuturesByHash.keySet());
         addIfPresent(hashes, previewAssetHash);
         SceneRuntimeState stateSnapshot = currentState;
         if (stateSnapshot != null) addIfPresent(hashes, stateSnapshot.getAssetHash());
@@ -610,6 +616,7 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
     public Set<String> activeCpuBuildAssetHashes() {
         Set<String> hashes = new HashSet<>();
         addIfPresent(hashes, preparingAssetHash);
+        hashes.addAll(preparingFuturesByHash.keySet());
         hashes.addAll(additionalLoadingHashes);
         hashes.addAll(additionalPrefetchWaiters.keySet());
         hashes.addAll(primaryPrefetchWaiters.assetHashes());
@@ -729,6 +736,23 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
         }
     }
 
+    void setPrimaryBuildLauncherForTest(
+            java.util.function.Function<SceneAssetDescriptor, CompletableFuture<SceneMeshBuilder.MeshBuildResult>> launcher) {
+        this.primaryBuildLauncher = launcher;
+    }
+
+    String getLoadedAssetHashForTest() {
+        return loadedAssetHash;
+    }
+
+    String getPreparedAssetHashForTest() {
+        return preparedAssetHash;
+    }
+
+    Set<String> getPreparingHashesForTest() {
+        return Set.copyOf(preparingFuturesByHash.keySet());
+    }
+
     private synchronized CompletableFuture<Boolean> prepareMesh(SceneAssetDescriptor descriptor) {
         String sha256 = descriptor.sha256();
         if (Objects.equals(sha256, loadedAssetHash) && currentMeshSet != null
@@ -739,27 +763,36 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
                 && !preparedMeshSet.isEmpty() && !preparedMeshSet.isClosed()) {
             return CompletableFuture.completedFuture(true);
         }
-        if (Objects.equals(sha256, preparingAssetHash) && preparingFuture != null) {
-            return preparingFuture;
+        CompletableFuture<Boolean> existing = preparingFuturesByHash.get(sha256);
+        if (existing != null) {
+            return existing;
         }
 
-        final long generation = ++meshLoadGeneration;
-        var oldBuild = preparingBuildFuture;
-        var oldResult = preparingFuture;
-        preparingBuildFuture = null;
-        if (preparedMeshSet != null) preparedMeshSet.close();
-        preparedMeshSet = null;
-        preparedAssetHash = "";
+        final long generation = meshLoadGeneration;
         preparingAssetHash = sha256;
         CompletableFuture<Boolean> result = new CompletableFuture<>();
-        preparingFuture = result;
-        if (oldBuild != null) oldBuild.cancel(false);
-        if (oldResult != null) oldResult.complete(false);
+        preparingFuturesByHash.put(sha256, result);
+
+        var testLauncher = primaryBuildLauncher;
+        if (testLauncher != null) {
+            CompletableFuture<SceneMeshBuilder.MeshBuildResult> buildFuture = testLauncher.apply(descriptor);
+            if (buildFuture == null) {
+                finishPrepare(generation, sha256, null, result);
+                return result;
+            }
+            preparingBuildsByHash.put(sha256, buildFuture);
+            buildFuture.thenAccept(buildResult -> finishPrepare(generation, sha256, buildResult, result))
+                    .exceptionally(ex -> {
+                        finishPrepare(generation, sha256, null, result);
+                        return null;
+                    });
+            return result;
+        }
 
         SceneAssetCache.getInstance().getOrFetchAsset(descriptor,
                 SceneAssetDownloadQueue.Priority.PRIMARY_RUNTIME, assetData -> {
             synchronized (this) {
-                if (generation != meshLoadGeneration || !Objects.equals(sha256, preparingAssetHash)) {
+                if (generation != meshLoadGeneration || preparingFuturesByHash.get(sha256) != result) {
                     result.complete(false);
                     return;
                 }
@@ -772,12 +805,12 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
                     SceneMeshBuilder.buildMeshWithReportAsync(assetData, false,
                             SceneBuildScheduler.Priority.PRIMARY);
             synchronized (this) {
-                if (generation != meshLoadGeneration || !Objects.equals(sha256, preparingAssetHash)) {
+                if (generation != meshLoadGeneration || preparingFuturesByHash.get(sha256) != result) {
                     buildFuture.cancel(false);
                     result.complete(false);
                     return;
                 }
-                preparingBuildFuture = buildFuture;
+                preparingBuildsByHash.put(sha256, buildFuture);
             }
             buildFuture.thenAccept(buildResult -> finishPrepare(generation, sha256, buildResult, result))
                     .exceptionally(ex -> {
@@ -793,14 +826,16 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
                                CompletableFuture<Boolean> result) {
         boolean success;
         synchronized (this) {
-            if (generation != meshLoadGeneration || !Objects.equals(sha256, preparingAssetHash)) {
+            if (generation != meshLoadGeneration || preparingFuturesByHash.get(sha256) != result) {
                 if (buildResult != null && buildResult.meshSet() != null) buildResult.meshSet().close();
                 result.complete(false);
                 return;
             }
-            preparingAssetHash = "";
-            preparingFuture = null;
-            preparingBuildFuture = null;
+            preparingFuturesByHash.remove(sha256, result);
+            preparingBuildsByHash.remove(sha256);
+            if (Objects.equals(preparingAssetHash, sha256)) {
+                preparingAssetHash = preparingFuturesByHash.keySet().stream().findFirst().orElse("");
+            }
             SceneMeshSet meshSet = buildResult != null ? buildResult.meshSet() : null;
             SceneCompatibilityReport report = buildResult != null ? buildResult.report() : null;
             if (report != null) {
@@ -821,21 +856,36 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
             success = meshSet != null && !meshSet.isEmpty() && !meshSet.isClosed()
                     && !hasFatalMaterialIssue;
             if (success) {
-                preparedMeshSet = meshSet;
-                preparedAssetHash = sha256;
                 boolean wantedByPreview = previewActive && Objects.equals(previewAssetHash, sha256);
                 boolean wantedByRuntime = !previewActive && currentState.isActive()
                         && Objects.equals(currentState.getAssetHash(), sha256);
                 if (wantedByPreview || wantedByRuntime) {
-                    activatePreparedMesh(sha256);
+                    if (currentMeshSet != null && currentMeshSet != meshSet) currentMeshSet.close();
+                    currentMeshSet = meshSet;
+                    loadedAssetHash = sha256;
+                    if (Objects.equals(preparedAssetHash, sha256)) {
+                        if (preparedMeshSet != null && preparedMeshSet != meshSet) preparedMeshSet.close();
+                        preparedMeshSet = null;
+                        preparedAssetHash = "";
+                    }
+                    enforceMeshBudget();
+                    LOGGER.info("已启用预编译场景 GPU 网格: hash={}", shortHash(sha256));
+                    if (wantedByRuntime) {
+                        enableRuntimeEffects();
+                    }
                 } else {
+                    if (preparedMeshSet != null && preparedMeshSet != meshSet) preparedMeshSet.close();
+                    preparedMeshSet = meshSet;
+                    preparedAssetHash = sha256;
                     enforceMeshBudget();
                 }
             } else if (meshSet != null) {
                 meshSet.close();
             }
         }
-        SceneAssetCache.getInstance().trimMemoryCacheIfOverQuota();
+        if (primaryBuildLauncher == null) {
+            SceneAssetCache.getInstance().trimMemoryCacheIfOverQuota();
+        }
         result.complete(success);
     }
 
@@ -1578,6 +1628,43 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
         return String.format(java.util.Locale.ROOT, "%.2f", value);
     }
 
+    /**
+     * Selects the primary mesh hash to rebuild after a resource reload.
+     * Prioritizes the currently desired preview/runtime asset over any stale {@code loadedAssetHash}
+     * left from before a transition (e.g. A -> B), preventing reload from rebuilding A while leaving B blank.
+     */
+    static String selectPrimaryReloadHash(
+            boolean previewActive,
+            String previewAssetHash,
+            boolean runtimeActive,
+            String runtimeAssetHash,
+            Set<String> primaryPrefetchHashes,
+            String preparingAssetHash,
+            String preparedAssetHash,
+            String loadedAssetHash) {
+        if (previewActive && previewAssetHash != null && !previewAssetHash.isBlank()) {
+            return previewAssetHash;
+        }
+        if (!previewActive && runtimeActive && runtimeAssetHash != null && !runtimeAssetHash.isBlank()) {
+            return runtimeAssetHash;
+        }
+        if (preparingAssetHash != null && !preparingAssetHash.isBlank()) {
+            return preparingAssetHash;
+        }
+        if (preparedAssetHash != null && !preparedAssetHash.isBlank()) {
+            return preparedAssetHash;
+        }
+        if (loadedAssetHash != null && !loadedAssetHash.isBlank()) {
+            return loadedAssetHash;
+        }
+        if (primaryPrefetchHashes != null) {
+            for (String hash : primaryPrefetchHashes) {
+                if (hash != null && !hash.isBlank()) return hash;
+            }
+        }
+        return "";
+    }
+
     public synchronized void onResourceReload() {
         LOGGER.info("收到客户端资源重载，重构场景网格与材质批次");
         SceneMaterialKey.clearRenderTypeCache();
@@ -1587,13 +1674,16 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
         Set<String> prefetchHashes = new HashSet<>(additionalPrefetchWaiters.keySet());
         Set<String> primaryPrefetchHashes = primaryPrefetchWaiters.suspend();
 
-        // The in-flight vote asset must survive even when an older map's mesh is still displayed.
-        String toReload = primaryPrefetchHashes.contains(preparingAssetHash) ? preparingAssetHash
-                : (!loadedAssetHash.isBlank() ? loadedAssetHash
-                : (!preparedAssetHash.isBlank() ? preparedAssetHash
-                : (!preparingAssetHash.isBlank() ? preparingAssetHash
-                : (previewActive ? previewAssetHash
-                : (currentState != null ? currentState.getAssetHash() : "")))));
+        String toReload = selectPrimaryReloadHash(
+                previewActive,
+                previewAssetHash,
+                currentState != null && currentState.isActive(),
+                currentState != null ? currentState.getAssetHash() : "",
+                primaryPrefetchHashes,
+                preparingAssetHash,
+                preparedAssetHash,
+                loadedAssetHash
+        );
 
         clearMesh();
 
@@ -1642,11 +1732,11 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
 
     public synchronized void clearMesh() {
         meshLoadGeneration++;
-        var build = preparingBuildFuture;
-        var result = preparingFuture;
+        List<CompletableFuture<SceneMeshBuilder.MeshBuildResult>> builds = new ArrayList<>(preparingBuildsByHash.values());
+        List<CompletableFuture<Boolean>> results = new ArrayList<>(preparingFuturesByHash.values());
+        preparingBuildsByHash.clear();
+        preparingFuturesByHash.clear();
         SceneMeshSet current = currentMeshSet, prepared = preparedMeshSet;
-        preparingBuildFuture = null;
-        preparingFuture = null;
         currentMeshSet = null;
         preparedMeshSet = null;
         preparedAssetHash = "";
@@ -1655,11 +1745,16 @@ public final class SceneRenderRuntime implements com.habitrain.core.api.spi.Scen
         if (current != null) current.close();
         if (prepared != null) prepared.close();
         // Complete callbacks only after the old ownership has been fully detached.
-        if (build != null) build.cancel(false);
-        if (result != null) result.complete(false);
+        for (CompletableFuture<SceneMeshBuilder.MeshBuildResult> build : builds) {
+            build.cancel(false);
+        }
+        for (CompletableFuture<Boolean> result : results) {
+            result.complete(false);
+        }
     }
 
     public synchronized void reset() {
+        primaryBuildLauncher = null;
         lastServerProtocolVersion = com.habitrain.core.scene.network.SceneProtocol.LEGACY_VERSION;
         previewActive = false;
         previewMapKey = "";

@@ -2,8 +2,14 @@ package com.habitrain.core.game.sre.mixin;
 
 import com.habitrain.core.config.ConfigManager;
 import com.habitrain.core.config.MinigameConfigEntry;
+import com.habitrain.core.game.sre.role.HabiRoundSession;
+import com.habitrain.core.game.sre.task.MinigameRewardGuard;
+import io.wifi.starrailexpress.cca.AreasWorldComponent;
+import io.wifi.starrailexpress.cca.SREGameWorldComponent;
 import io.wifi.starrailexpress.cca.SREPlayerMoodComponent;
 import io.wifi.starrailexpress.cca.SREPlayerShopComponent;
+import io.wifi.starrailexpress.game.GameUtils;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,7 +35,17 @@ public class MinigameRewardMixin {
                                             int reward, String minigameId,
                                             CallbackInfoReturnable<Boolean> cir) {
         try {
-            if (!cir.getReturnValue()) return;
+            if (!Boolean.TRUE.equals(cir.getReturnValue())) return;
+            if (player == null || pos == null || !(player.level() instanceof ServerLevel level)) return;
+            boolean running = SREGameWorldComponent.KEY.get(level).isRunning();
+            boolean questEnabled = AreasWorldComponent.KEY.get(level).areasSettings.minigameQuestEnabled;
+            boolean eligible = !player.isSpectator() && GameUtils.isPlayerAliveAndSurvival(player);
+            String roundId = HabiRoundSession.currentRoundId(level);
+            if (!MinigameRewardGuard.tryClaim(
+                    true, running, questEnabled, eligible,
+                    level.dimension(), roundId, player.getUUID(), pos, minigameId, level.getGameTime())) {
+                return;
+            }
             MinigameConfigEntry entry = ConfigManager.getInstance().getMinigameConfig(minigameId);
             if (entry == null) return;
 

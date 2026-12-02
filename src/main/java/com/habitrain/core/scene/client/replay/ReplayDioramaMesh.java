@@ -150,11 +150,14 @@ final class ReplayDioramaMesh {
         if (deltas == null || deltas.isEmpty() || origin == null || origin.isEmpty()) {
             return DynamicWorld.staticOnly(baseAsset);
         }
-        String cacheKey = baseAsset.fingerprint + "#" + baseAsset.sections.size() + "#" + deltaSignature(deltas);
+        String cacheKey = dynamicCacheKey(baseAsset, origin, deltas);
         DynamicWorld cached = dynamicCache.get(cacheKey);
-        if (cached != null) {
+        if (cached != null && cached.matchesInput(baseAsset.fingerprint, origin, deltas)) {
             cached.touch();
             return cached;
+        }
+        if (cached != null) {
+            cached.close();
         }
         DynamicWorld created = DynamicWorld.create(baseAsset, origin, deltas, cacheKey);
         dynamicCache.put(cacheKey, created);
@@ -162,14 +165,45 @@ final class ReplayDioramaMesh {
         return created;
     }
 
-    private static int deltaSignature(List<ReplayBlockDelta> deltas) {
-        int h = deltas.size() * 31;
-        if (!deltas.isEmpty()) {
-            h = h * 31 + deltas.getFirst().hashCode();
-            h = h * 31 + deltas.getLast().hashCode();
-            h = h * 31 + deltas.get(deltas.size() / 2).hashCode();
+    /**
+     * Deterministic cache key over base map identity, origin bounds, and EVERY dynamic block delta entry
+     * (replacing 3-point sampling so replays sharing one map snapshot never collide on unsampled deltas).
+     */
+    static String dynamicCacheKey(SceneAssetCodec.AssetData baseAsset, SceneBounds origin, List<ReplayBlockDelta> deltas) {
+        try {
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            var out = new java.io.DataOutputStream(new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), md));
+            out.writeUTF(baseAsset.fingerprint == null ? "" : baseAsset.fingerprint);
+            out.writeInt(baseAsset.dataVersion);
+            out.writeInt(baseAsset.sections.size());
+            if (baseAsset.sourceBounds != null) {
+                out.writeInt(baseAsset.sourceBounds.minX());
+                out.writeInt(baseAsset.sourceBounds.minY());
+                out.writeInt(baseAsset.sourceBounds.minZ());
+                out.writeInt(baseAsset.sourceBounds.maxX());
+                out.writeInt(baseAsset.sourceBounds.maxY());
+                out.writeInt(baseAsset.sourceBounds.maxZ());
+            }
+            out.writeInt(origin.minX());
+            out.writeInt(origin.minY());
+            out.writeInt(origin.minZ());
+            out.writeInt(origin.maxX());
+            out.writeInt(origin.maxY());
+            out.writeInt(origin.maxZ());
+            out.writeInt(deltas.size());
+            for (ReplayBlockDelta d : deltas) {
+                out.writeInt(d.tick());
+                out.writeInt(d.x());
+                out.writeInt(d.y());
+                out.writeInt(d.z());
+                out.writeByte(d.reasonFlags());
+                out.writeUTF(d.blockState());
+            }
+            out.flush();
+            return java.util.HexFormat.of().formatHex(md.digest());
+        } catch (Exception impossible) {
+            throw new IllegalStateException("Failed to hash dynamic replay deltas", impossible);
         }
-        return h;
     }
 
     static void update(@Nullable SceneAssetCodec.AssetData asset, int present, int total) {
@@ -237,6 +271,9 @@ final class ReplayDioramaMesh {
      */
     static final class DynamicWorld {
         private final SceneAssetCodec.AssetData staticAsset;
+        private final String baseFingerprint;
+        private final @Nullable SceneBounds originBounds;
+        private final List<ReplayBlockDelta> rawDeltas;
         private final List<ReplayBlockDelta> sortedDeltas;
         private final int offsetX, offsetY, offsetZ;
         private final Map<Long, BlockHistory> histories;
@@ -273,9 +310,14 @@ final class ReplayDioramaMesh {
             }
         }
 
-        private DynamicWorld(SceneAssetCodec.AssetData staticAsset, List<ReplayBlockDelta> sortedDeltas,
+        private DynamicWorld(SceneAssetCodec.AssetData staticAsset, String baseFingerprint,
+                             @Nullable SceneBounds originBounds, List<ReplayBlockDelta> rawDeltas,
+                             List<ReplayBlockDelta> sortedDeltas,
                              int offsetX, int offsetY, int offsetZ, Map<Long, BlockHistory> histories) {
             this.staticAsset = staticAsset;
+            this.baseFingerprint = baseFingerprint;
+            this.originBounds = originBounds;
+            this.rawDeltas = rawDeltas;
             this.sortedDeltas = sortedDeltas;
             this.offsetX = offsetX;
             this.offsetY = offsetY;
@@ -283,8 +325,14 @@ final class ReplayDioramaMesh {
             this.histories = histories;
         }
 
+        boolean matchesInput(@Nullable String fingerprint, @Nullable SceneBounds origin, List<ReplayBlockDelta> deltas) {
+            return Objects.equals(this.baseFingerprint, fingerprint)
+                    && Objects.equals(this.originBounds, origin)
+                    && this.rawDeltas.equals(deltas);
+        }
+
         static DynamicWorld staticOnly(SceneAssetCodec.AssetData base) {
-            return new DynamicWorld(base, List.of(), 0, 0, 0, Map.of());
+            return new DynamicWorld(base, base.fingerprint, null, List.of(), List.of(), 0, 0, 0, Map.of());
         }
 
         static DynamicWorld create(SceneAssetCodec.AssetData base, SceneBounds origin,
@@ -310,7 +358,7 @@ final class ReplayDioramaMesh {
                 ordered.add(d);
                 uniquePositions.putIfAbsent(d.posKey(), new int[]{lx, ly, lz});
             }
-            if (ordered.isEmpty()) return staticOnly(base);
+            if (ordered.isEmpty()) return new DynamicWorld(base, base.fingerprint, origin, List.copyOf(deltas), List.of(), 0, 0, 0, Map.of());
             if (!sorted) ordered.sort(Comparator.comparingInt(ReplayBlockDelta::tick));
 
             // Group dynamic cells by section so untouched sections are shared by reference
@@ -375,7 +423,8 @@ final class ReplayDioramaMesh {
             for (var entry : initials.entrySet()) {
                 histories.put(entry.getKey(), new BlockHistory(entry.getValue(), changes.get(entry.getKey())));
             }
-            return new DynamicWorld(stripped, List.copyOf(ordered), offX, offY, offZ, histories);
+            return new DynamicWorld(stripped, base.fingerprint, origin, List.copyOf(deltas),
+                    List.copyOf(ordered), offX, offY, offZ, histories);
         }
 
         /** Static base asset with dynamic coordinates masked out (pass into {@link ReplayDioramaMesh#update}). */

@@ -85,8 +85,10 @@ final class ReplayKineticOverlay {
             if (o.quality.mp4GrainAlpha > 0) p.grain(o.quality.mp4GrainAlpha, 0);
         } else p.grain(0.06, frame);
         if (s.act() == Act.ACTION && options.showSkillToasts()) {
-            ReplaySkillFallbackHud.renderOnCanvas(c, model, cs != null && cs.splitScreen() ? cs.rightPovTick() : s.replayTick(),
-                    w * 0.62f, 0f, w * 0.38f - 10f, h - 120f, true, true, true, 2, 0.94f);
+            double toastTick = cs != null && cs.splitScreen() ? cs.rightPovTick() : s.replayTick();
+            ReplaySkillFallbackHud.renderOnCanvas(c, model, toastTick,
+                    w * 0.62f, 0f, w * 0.38f - 10f, h - 120f, true, true, true, 2, 0.94f,
+                    id -> o.roleRevealed(id, toastTick));
         }
         switch (s.act()) {
             case TITLE -> ReplayKineticTitles.title(p, theme, k, titleData());
@@ -400,8 +402,11 @@ final class ReplayKineticOverlay {
                 revealed ? a.factionColor() : ReplayPalette.TEXT_MUTED, a == model.mvp, a.p.winner());
     }
 
-    private ReplayKineticData.Person fullPerson(ReplayBoardModel.Actor a) {
-        return new ReplayKineticData.Person(a.p.id(), a.name, a.role, a.factionColor(), a == model.mvp, a.p.winner());
+    ReplayKineticData.Person endingPerson(ReplayBoardModel.Actor a) {
+        double endTick = model.replay.durationTicks();
+        boolean revealed = o.roleRevealed(a.p.id(), endTick);
+        return new ReplayKineticData.Person(a.p.id(), a.name, revealed ? a.role : Component.literal("???"),
+                revealed ? a.factionColor() : ReplayPalette.TEXT_MUTED, a == model.mvp, a.p.winner());
     }
 
     // ------------------------------------------------------------------ other acts
@@ -415,7 +420,7 @@ final class ReplayKineticOverlay {
         return new ReplayKineticData.Title(Component.literal(model.replay.mapName()),
                 ReplayVideoOverlay.ticketMode(model.replay.modeId(), model.modeLabel), o.date,
                 ReplayStagePlan.clock(model.replay.durationTicks()), model.actors.length, o.trainNo,
-                subject == null ? null : fullPerson(subject), view, pace, model.mapW, model.mapD, model.mapH);
+                subject == null ? null : person(subject, 0.0), view, pace, model.mapW, model.mapD, model.mapH);
     }
 
     private List<ReplayKineticData.Stat> stats(double k) {
@@ -439,19 +444,19 @@ final class ReplayKineticOverlay {
         return new ReplayKineticData.Stat(Component.translatable("habitrain_core.replay_video." + key), value, color);
     }
 
-    private ReplayKineticData.Victory victoryData() {
+    ReplayKineticData.Victory victoryData() {
         List<ReplayKineticData.Person> winners = new ArrayList<>();
-        for (var a : model.winners) winners.add(fullPerson(a));
+        for (var a : model.winners) winners.add(endingPerson(a));
         Component sub = model.subtitle;
         if (!model.modeLabel.getString().isBlank() && !model.modeLabel.getString().equals(model.subtitle.getString())) {
             sub = Component.empty().append(model.subtitle).append("  \u00b7  ").append(model.modeLabel);
         }
         boolean personal = theme == ReplayKineticTheme.DOSSIER && subject != null;
         return new ReplayKineticData.Victory(model.title, sub, model.winColor, winners,
-                personal ? fullPerson(subject) : null, personal ? subject.p.winner() : null);
+                personal ? endingPerson(subject) : null, personal ? subject.p.winner() : null);
     }
 
-    private ReplayKineticData.Mvp mvpData(ReplayBoardModel.Actor m) {
+    ReplayKineticData.Mvp mvpData(ReplayBoardModel.Actor m) {
         var sp = m.p;
         List<ReplayKineticData.Stat> st = List.of(
                 stat("mvp.score", String.valueOf(sp.score()), theme.ink),
@@ -460,10 +465,10 @@ final class ReplayKineticOverlay {
                 stat("mvp.items", String.valueOf(sp.itemUses()), theme.ink));
         double[] ratios = {sp.score() / (double) o.maxScore, sp.kills() / (double) o.maxKills,
                 sp.survivalSeconds() / (double) o.maxSurvival, sp.itemUses() / (double) o.maxItems};
-        return new ReplayKineticData.Mvp(fullPerson(m), st, ratios);
+        return new ReplayKineticData.Mvp(endingPerson(m), st, ratios);
     }
 
-    private ReplayKineticData.Outro outroData(double k, double len) {
+    ReplayKineticData.Outro outroData(double k, double len) {
         var ranking = o.ranking;
         int pageSize = ReplayVideoScript.OUTRO_PAGE_SIZE;
         int pages = Math.max(1, (ranking.size() + pageSize - 1) / pageSize);
@@ -482,7 +487,7 @@ final class ReplayKineticOverlay {
         UUID focus = o.focusPlayer();
         for (int i = page * pageSize; i < Math.min(ranking.size(), (page + 1) * pageSize); i++) {
             var a = ranking.get(i);
-            rows.add(new ReplayKineticData.Row(i + 1, fullPerson(a), a.p.kills(), a.p.score(),
+            rows.add(new ReplayKineticData.Row(i + 1, endingPerson(a), a.p.kills(), a.p.score(),
                     ReplayStagePlan.clock(a.p.survivalSeconds() * 20.0), focus != null && focus.equals(a.p.id())));
         }
         Component kills;

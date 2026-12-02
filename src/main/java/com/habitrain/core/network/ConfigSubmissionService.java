@@ -80,7 +80,7 @@ public final class ConfigSubmissionService {
                                 com.habitrain.core.scene.server.SceneAssetStore.getInstance().deleteConfiguredAsset(key);
                             }
                         }
-                        if (!Objects.equals(beforeModeMapVote, manager.getModeMapVoteSettings().toJson())) {
+                        if (!ConfigPatch.equalsPreservingOrder(beforeModeMapVote, manager.getModeMapVoteSettings().toJson())) {
                             com.habitrain.core.vote.MapFileMonitor.invalidateIntroCache();
                             broadcastMapProfiles(server, manager);
                         }

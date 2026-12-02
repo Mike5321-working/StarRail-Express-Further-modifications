@@ -65,13 +65,28 @@ public record RoleEconomyProfile(List<ShopEntry> shopEntries,
         return shopEntries();
     }
 
-    private static ShopEntry copyEntry(ShopEntry entry) {
+    /**
+     * Full-fidelity copy for plain {@link ShopEntry} instances: isolates mutable {@link ItemStack}
+     * while preserving {@code currency}, {@code weight}, and {@code failedMessage}.
+     */
+    public static ShopEntry copyShopEntry(ShopEntry entry) {
+        if (entry == null) {
+            return null;
+        }
         if (entry.getClass() == ShopEntry.class) {
             ItemStack stack = entry.stack();
             ItemStack cloned = (stack == null || stack.isEmpty()) ? ItemStack.EMPTY : stack.copy();
-            return new ShopEntry(cloned, entry.price(), entry.type());
+            ShopEntry copy = new ShopEntry(cloned, entry.price(), entry.type(), entry.currency(), entry.weight());
+            if (entry.getFailedMessage() != null) {
+                copy.setFailedMessage(entry.getFailedMessage().copy());
+            }
+            return copy;
         }
         return entry;
+    }
+
+    private static ShopEntry copyEntry(ShopEntry entry) {
+        return copyShopEntry(entry);
     }
 
     @Override
@@ -101,7 +116,9 @@ public record RoleEconomyProfile(List<ShopEntry> shopEntries,
         if (a == b) return true;
         if (a == null || b == null) return false;
         if (a.getClass() != b.getClass()) return false;
-        if (a.price() != b.price() || a.type() != b.type()) return false;
+        if (a.price() != b.price() || a.type() != b.type()
+                || a.currency() != b.currency() || a.weight() != b.weight()
+                || !Objects.equals(a.getFailedMessage(), b.getFailedMessage())) return false;
         ItemStack sa = a.stack();
         ItemStack sb = b.stack();
         if (sa == sb) return true;
@@ -113,7 +130,7 @@ public record RoleEconomyProfile(List<ShopEntry> shopEntries,
         if (e == null) return 0;
         ItemStack s = e.stack();
         int sh = (s == null || s.isEmpty()) ? 0 : Objects.hash(s.getItem(), s.getCount());
-        return Objects.hash(e.getClass(), e.price(), e.type(), sh);
+        return Objects.hash(e.getClass(), e.price(), e.type(), e.currency(), e.weight(), e.getFailedMessage(), sh);
     }
 
     public static final class Builder {

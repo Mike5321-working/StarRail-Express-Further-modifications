@@ -2,6 +2,7 @@ package com.habitrain.core.game.sre.role.sins.component;
 
 import com.habitrain.core.HabiTrainCore;
 import com.habitrain.core.game.sre.role.HabiRoles;
+import com.habitrain.core.game.sre.role.HabiRoundSession;
 import com.habitrain.core.game.sre.role.sins.SevenSins;
 import io.wifi.starrailexpress.SRE;
 import io.wifi.starrailexpress.api.RoleComponent;
@@ -17,6 +18,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundSource;
@@ -27,17 +29,21 @@ import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import org.agmas.harpymodloader.commands.RoleCountManager;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.ladysnake.cca.api.v3.component.ComponentKey;
 import org.ladysnake.cca.api.v3.component.ComponentRegistry;
 import org.ladysnake.cca.api.v3.component.tick.ServerTickingComponent;
 
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 暴怒：杀手方中立。杀手及杀手方中立队友死亡时积累愤怒；每达到一轮
@@ -64,6 +70,7 @@ public final class WrathComponent implements RoleComponent, ServerTickingCompone
     private int berserkThreshold = 1;
     private int berserkTriggers;
     private boolean berserkActive;
+    private @Nullable String activeRoundId;
 
     public WrathComponent(Player player) {
         this.player = player;
@@ -134,13 +141,17 @@ public final class WrathComponent implements RoleComponent, ServerTickingCompone
             killerCount = participants / 6;
         }
         int threshold = berserkThresholdForKillerCount(killerCount);
+        String roundId = HabiRoundSession.currentRoundId(level);
+        WrathReconnectStore.recordRoundThreshold(level.dimension(), roundId, threshold);
 
         for (ServerPlayer self : level.players()) {
             if (self == null || self.isSpectator()) continue;
             if (!HabiRoles.isHabiRole(self, SevenSins.WRATH)) continue;
             WrathComponent component = KEY.get(self);
             if (component == null) continue;
+            component.activeRoundId = roundId;
             component.berserkThreshold = threshold;
+            component.saveSnapshot(level.dimension(), roundId, self.getUUID());
             component.sync(self);
             HabiTrainCore.LOGGER.info(
                     "[Wrath] {} armed: participants={}, killers={}, threshold={}",
@@ -184,6 +195,7 @@ public final class WrathComponent implements RoleComponent, ServerTickingCompone
             berserkTriggers = dueTriggers;
             startBerserk(self);
         } else {
+            saveSnapshotForCurrentPlayer();
             sync(self);
         }
     }
@@ -202,6 +214,7 @@ public final class WrathComponent implements RoleComponent, ServerTickingCompone
                     self.getGameProfile().getName(), t);
         }
         updateKnockbackImmunity(self, berserkActive);
+        saveSnapshotForCurrentPlayer();
         sync(self);
         if (berserkActive) {
             self.displayClientMessage(Component.translatable(
@@ -300,18 +313,105 @@ public final class WrathComponent implements RoleComponent, ServerTickingCompone
     @Override
     public void init() {
         clear();
+        if (player instanceof ServerPlayer sp && sp.level() instanceof ServerLevel level) {
+            String roundId = HabiRoundSession.currentRoundId(level);
+            activeRoundId = roundId;
+            if (roundId != null) {
+                Integer knownThreshold = WrathReconnectStore.getRoundThreshold(level.dimension(), roundId);
+                if (knownThreshold != null) {
+                    berserkThreshold = Math.max(1, knownThreshold);
+                }
+                saveSnapshot(level.dimension(), roundId, sp.getUUID());
+            }
+            sync(sp);
+        }
     }
 
-    @Override
-    public void clear() {
-        boolean dirty = !countedTeammateDeaths.isEmpty() || rage != 0 || teammateDeaths != 0
-                || berserkThreshold != 1 || berserkTriggers != 0 || berserkActive;
+    /** Restores round-scoped Wrath threshold and accumulated deaths/rage on same-round reconnect. */
+    public void restoreOnReconnect(ServerPlayer sp, @Nullable String roundId) {
+        if (sp == null || !(sp.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String effectiveRound = (roundId != null && !roundId.isBlank())
+                ? roundId
+                : HabiRoundSession.currentRoundId(level);
         countedTeammateDeaths.clear();
         rage = 0;
         teammateDeaths = 0;
         berserkThreshold = 1;
         berserkTriggers = 0;
         berserkActive = false;
+        activeRoundId = effectiveRound;
+
+        WrathReconnectStore.Snapshot restored = WrathReconnectStore.restore(
+                level.dimension(), effectiveRound, sp.getUUID(), isPsychoActive(sp));
+        if (restored != null) {
+            countedTeammateDeaths.addAll(restored.countedTeammateDeaths());
+            rage = restored.rage();
+            teammateDeaths = restored.teammateDeaths();
+            berserkThreshold = Math.max(1, restored.berserkThreshold());
+            berserkTriggers = restored.berserkTriggers();
+            berserkActive = restored.berserkActive();
+        }
+        if (rage > 0) {
+            applyRageEffects(sp, effectStacksForRage(rage));
+        }
+        updateKnockbackImmunity(sp, berserkActive);
+        saveSnapshot(level.dimension(), effectiveRound, sp.getUUID());
+        sync(sp);
+    }
+
+    /** Retires Wrath state when the player changes role or leaves the role in the current round. */
+    public static void retireRole(@Nullable Player player) {
+        if (player == null) return;
+        WrathReconnectStore.clearPlayer(player.getUUID());
+        try {
+            KEY.get(player).clear();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void clearPlayerSnapshots(@Nullable UUID playerId) {
+        WrathReconnectStore.clearPlayer(playerId);
+    }
+
+    public static void resetRound(@Nullable ResourceKey<Level> dimension) {
+        WrathReconnectStore.resetRound(dimension);
+    }
+
+    public static void clearRuntimeState() {
+        WrathReconnectStore.clearAll();
+    }
+
+    private void saveSnapshot(@Nullable ResourceKey<Level> dimension, @Nullable String roundId, @Nullable UUID playerId) {
+        WrathReconnectStore.save(dimension, roundId, playerId,
+                new WrathReconnectStore.Snapshot(
+                        Math.max(1, berserkThreshold), rage, teammateDeaths,
+                        countedTeammateDeaths, berserkTriggers, berserkActive));
+    }
+
+    private void saveSnapshotForCurrentPlayer() {
+        if (player == null || !(player.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String roundId = activeRoundId != null ? activeRoundId : HabiRoundSession.currentRoundId(level);
+        if (roundId != null) {
+            activeRoundId = roundId;
+            saveSnapshot(level.dimension(), roundId, player.getUUID());
+        }
+    }
+
+    @Override
+    public void clear() {
+        boolean dirty = !countedTeammateDeaths.isEmpty() || rage != 0 || teammateDeaths != 0
+                || berserkThreshold != 1 || berserkTriggers != 0 || berserkActive || activeRoundId != null;
+        countedTeammateDeaths.clear();
+        rage = 0;
+        teammateDeaths = 0;
+        berserkThreshold = 1;
+        berserkTriggers = 0;
+        berserkActive = false;
+        activeRoundId = null;
         if (player instanceof ServerPlayer self) {
             updateKnockbackImmunity(self, false);
             if (dirty) {
@@ -344,6 +444,7 @@ public final class WrathComponent implements RoleComponent, ServerTickingCompone
         if (activeNow != berserkActive) {
             berserkActive = activeNow;
             updateKnockbackImmunity(self, activeNow);
+            saveSnapshotForCurrentPlayer();
             sync(self);
         } else if (activeNow) {
             // Reassert after other effects/modifiers touch the attribute.

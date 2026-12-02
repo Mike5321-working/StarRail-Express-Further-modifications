@@ -133,6 +133,72 @@ class ReplayFfmpegManagerTest {
         }
     }
 
+    @Test
+    void oversizedMirrorResponseIsRejectedBeforeExceedingCapAndFailsOverToNextMirror(@TempDir Path tempDir) throws Exception {
+        byte[] payload = "valid-pinned-ffmpeg-payload-v6.1.1".getBytes(StandardCharsets.UTF_8);
+        byte[] validGz = gzip(payload);
+        String expectedSha256 = sha256(validGz);
+        byte[] oversizedChunk = new byte[validGz.length + 131_072];
+        java.util.Arrays.fill(oversizedChunk, (byte) 0x5A);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        // Mirror 1: declares oversized Content-Length header
+        server.createContext("/mirror-oversize-header", ex -> {
+            ex.sendResponseHeaders(200, oversizedChunk.length);
+            try { ex.getResponseBody().write(oversizedChunk); } catch (IOException ignored) {}
+            ex.close();
+        });
+        // Mirror 2: chunked encoding (unknown Content-Length) streaming more bytes than pinned expectedBytes
+        server.createContext("/mirror-oversize-stream", ex -> {
+            ex.sendResponseHeaders(200, 0);
+            try { ex.getResponseBody().write(oversizedChunk); } catch (IOException ignored) {}
+            ex.close();
+        });
+        // Mirror 3: valid pinned archive
+        server.createContext("/mirror-ok", ex -> {
+            ex.sendResponseHeaders(200, validGz.length);
+            ex.getResponseBody().write(validGz);
+            ex.close();
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            String base = "http://127.0.0.1:" + port;
+
+            // Direct download check: oversized stream deletes partial file and rejects immediately
+            var client = java.net.http.HttpClient.newHttpClient();
+            Path directDest = tempDir.resolve("direct-oversize.gz.part");
+            IOException ex = assertThrows(IOException.class, () -> ReplayFfmpegManager.downloadAndVerifyGzip(
+                    client, base + "/mirror-oversize-stream", directDest, validGz.length, expectedSha256,
+                    java.util.concurrent.TimeUnit.SECONDS.toNanos(5)));
+            assertTrue(ex.getMessage().contains("limit") || ex.getMessage().contains("Oversized"),
+                    "Expected size limit error, got: " + ex.getMessage());
+            assertFalse(Files.exists(directDest), "Oversized download temp file must be deleted");
+
+            // Full failover chain skips both oversized mirrors and succeeds on mirror-ok
+            Path binDir = ReplayFfmpegManager.binDirectory(tempDir.resolve("install"));
+            ReplayFfmpegManager.PlatformAsset asset = new ReplayFfmpegManager.PlatformAsset(
+                    "test-x64", "ffmpeg-test.gz", validGz.length, expectedSha256, ReplayFfmpegManager.isWindows());
+            Path installed = ReplayFfmpegManager.installFromMirrors(
+                    binDir,
+                    asset,
+                    List.of(base + "/mirror-oversize-header", base + "/mirror-oversize-stream", base + "/mirror-ok"),
+                    candidate -> {
+                        try {
+                            return java.util.Arrays.equals(payload, Files.readAllBytes(candidate));
+                        } catch (IOException e) {
+                            return false;
+                        }
+                    });
+            assertArrayEquals(payload, Files.readAllBytes(installed));
+            try (var stream = Files.list(binDir)) {
+                assertEquals(List.of(installed), stream.toList(), "No temporary .part files should remain");
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static byte[] gzip(byte[] raw) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (GZIPOutputStream gz = new GZIPOutputStream(out)) {

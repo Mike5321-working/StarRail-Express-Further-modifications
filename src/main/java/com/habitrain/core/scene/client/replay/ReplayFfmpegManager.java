@@ -608,13 +608,16 @@ final class ReplayFfmpegManager {
     }
 
     private static void downloadAndVerifyGzip(HttpClient client, String url, Path dest,
-                                              long fallbackExpectedBytes, String expectedSha256) throws IOException {
-        downloadAndVerifyGzip(client, url, dest, fallbackExpectedBytes, expectedSha256, READ_STALL_TIMEOUT_NS);
+                                              long expectedBytes, String expectedSha256) throws IOException {
+        downloadAndVerifyGzip(client, url, dest, expectedBytes, expectedSha256, READ_STALL_TIMEOUT_NS);
     }
 
     static void downloadAndVerifyGzip(HttpClient client, String url, Path dest,
-                                      long fallbackExpectedBytes, String expectedSha256,
+                                      long expectedBytes, String expectedSha256,
                                       long readStallTimeoutNs) throws IOException {
+        if (expectedBytes <= 0L) {
+            throw new IOException("Invalid expected download size: " + expectedBytes);
+        }
         HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                 .timeout(REQUEST_TIMEOUT)
                 .header("User-Agent", "HabiTrainCore-FFmpegInstaller/1.0")
@@ -632,7 +635,13 @@ final class ReplayFfmpegManager {
             try (InputStream ignored = response.body()) {}
             throw new IOException("HTTP " + status);
         }
-        long contentLength = response.headers().firstValueAsLong("Content-Length").orElse(fallbackExpectedBytes);
+        var declaredLength = response.headers().firstValueAsLong("Content-Length");
+        if (declaredLength.isPresent() && (declaredLength.getAsLong() <= 0L || declaredLength.getAsLong() > expectedBytes)) {
+            try (InputStream ignored = response.body()) {}
+            deleteQuietly(dest);
+            throw new IOException("Oversized Content-Length " + declaredLength.getAsLong()
+                    + " exceeds pinned archive limit " + expectedBytes);
+        }
         MessageDigest digest = sha256Digest();
         long received = 0L;
         byte[] buffer = new byte[65536];
@@ -640,53 +649,65 @@ final class ReplayFfmpegManager {
         var stalled = new java.util.concurrent.atomic.AtomicBoolean();
         var done = new java.util.concurrent.atomic.AtomicBoolean();
         long effectiveStallNs = Math.max(TimeUnit.MILLISECONDS.toNanos(100), readStallTimeoutNs);
-        try (InputStream raw = response.body();
-             DigestInputStream in = new DigestInputStream(new BufferedInputStream(raw, 65536), digest);
-             OutputStream out = Files.newOutputStream(dest)) {
-            Thread watchdog = Thread.ofPlatform().daemon().name("habitrain-ffmpeg-stall-guard").start(() -> {
-                while (!done.get()) {
-                    long elapsed = System.nanoTime() - lastActivityNs.get();
-                    if (elapsed >= effectiveStallNs) {
-                        stalled.set(true);
-                        try { raw.close(); } catch (IOException ignored) {}
-                        return;
+        boolean success = false;
+        try {
+            try (InputStream raw = response.body();
+                 DigestInputStream in = new DigestInputStream(new BufferedInputStream(raw, 65536), digest);
+                 OutputStream out = Files.newOutputStream(dest)) {
+                Thread watchdog = Thread.ofPlatform().daemon().name("habitrain-ffmpeg-stall-guard").start(() -> {
+                    while (!done.get()) {
+                        long elapsed = System.nanoTime() - lastActivityNs.get();
+                        if (elapsed >= effectiveStallNs) {
+                            stalled.set(true);
+                            try { raw.close(); } catch (IOException ignored) {}
+                            return;
+                        }
+                        long sleepMs = Math.clamp(TimeUnit.NANOSECONDS.toMillis(effectiveStallNs - elapsed), 25L, 500L);
+                        try { Thread.sleep(sleepMs); }
+                        catch (InterruptedException ignored) { return; }
                     }
-                    long sleepMs = Math.clamp(TimeUnit.NANOSECONDS.toMillis(effectiveStallNs - elapsed), 25L, 500L);
-                    try { Thread.sleep(sleepMs); }
-                    catch (InterruptedException ignored) { return; }
-                }
-            });
-            try {
-                int read;
-                while ((read = in.read(buffer)) != -1) {
-                    lastActivityNs.set(System.nanoTime());
-                    checkCancelled();
-                    out.write(buffer, 0, read);
-                    received += read;
-                    if (contentLength > 0) {
-                        progress = Math.min(0.88, (received / (double) contentLength) * 0.88);
+                });
+                try {
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        lastActivityNs.set(System.nanoTime());
+                        checkCancelled();
+                        if (received > expectedBytes - read) {
+                            throw new IOException("Download exceeded pinned archive size limit (" + expectedBytes + " bytes)");
+                        }
+                        out.write(buffer, 0, read);
+                        received += read;
+                        progress = Math.min(0.88, (received / (double) expectedBytes) * 0.88);
                     }
+                } catch (IOException readFailure) {
+                    if (stalled.get()) {
+                        throw new IOException("Download stalled for "
+                                + TimeUnit.NANOSECONDS.toMillis(effectiveStallNs) + " ms", readFailure);
+                    }
+                    throw readFailure;
+                } finally {
+                    done.set(true);
+                    watchdog.interrupt();
                 }
-            } catch (IOException readFailure) {
-                if (stalled.get()) {
-                    throw new IOException("Download stalled for "
-                            + TimeUnit.NANOSECONDS.toMillis(effectiveStallNs) + " ms", readFailure);
-                }
-                throw readFailure;
-            } finally {
-                done.set(true);
-                watchdog.interrupt();
             }
-        }
-        if (stalled.get()) {
-            throw new IOException("Download stalled for " + TimeUnit.NANOSECONDS.toMillis(effectiveStallNs) + " ms");
-        }
-        if (received <= 0) {
-            throw new IOException("Empty download response");
-        }
-        String actualSha256 = HexFormat.of().formatHex(digest.digest());
-        if (!actualSha256.equalsIgnoreCase(expectedSha256)) {
-            throw new IOException("SHA-256 mismatch: expected " + expectedSha256 + ", got " + actualSha256);
+            if (stalled.get()) {
+                throw new IOException("Download stalled for " + TimeUnit.NANOSECONDS.toMillis(effectiveStallNs) + " ms");
+            }
+            if (received <= 0L) {
+                throw new IOException("Empty download response");
+            }
+            if (received != expectedBytes) {
+                throw new IOException("Download size mismatch: expected " + expectedBytes + " bytes, got " + received);
+            }
+            String actualSha256 = HexFormat.of().formatHex(digest.digest());
+            if (!actualSha256.equalsIgnoreCase(expectedSha256)) {
+                throw new IOException("SHA-256 mismatch: expected " + expectedSha256 + ", got " + actualSha256);
+            }
+            success = true;
+        } finally {
+            if (!success) {
+                deleteQuietly(dest);
+            }
         }
     }
 

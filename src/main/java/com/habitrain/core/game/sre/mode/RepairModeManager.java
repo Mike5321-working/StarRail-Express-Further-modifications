@@ -2,7 +2,18 @@ package com.habitrain.core.game.sre.mode;
 
 import com.habitrain.core.game.sre.rest.EliminatedRestAreaService;
 import io.wifi.starrailexpress.cca.ExtraSlotComponent;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import com.habitrain.core.vote.OptionVoteManager;
 import io.wifi.starrailexpress.cca.ParticipationComponent;
@@ -19,6 +30,8 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.storage.LevelResource;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -52,38 +65,139 @@ public final class RepairModeManager {
      */
     private static final ConcurrentMap<UUID, Integer> GAME_MODE_REFRESH = new ConcurrentHashMap<>();
     private static final ConcurrentMap<UUID, Boolean> REFRESH_WAS_FLYING = new ConcurrentHashMap<>();
-    /** 离线期间被移除维修状态、待下次上线清理创造背包并恢复游戏模式的玩家快照。 */
-    private static final ConcurrentMap<UUID, RepairEntry> PENDING_OFFLINE_EXIT_CLEANUP = new ConcurrentHashMap<>();
+    /**
+     * 待恢复的原背包与模式记录（覆盖两类场景：1. 对局期间在线退出维修，已立即收回创造权限但延后至安全大厅恢复原背包；
+     * 2. 离线退出/停服期间退出维修，待下次登录立即收回创造并在安全大厅恢复原背包）。
+     * 随世界数据目录持久化，跨服务器重启保留。
+     */
+    private static final ConcurrentMap<UUID, PendingRestoreRecord> PENDING_RESTORES = new ConcurrentHashMap<>();
+    private static final Object PERSIST_LOCK = new Object();
+    private static final String PENDING_STORE_FILENAME = "habitrain_repair_pending_restores.dat";
+    private static final long MAX_PENDING_NBT_BYTES = 16L * 1024L * 1024L;
+    private static volatile @Nullable Path pendingStorePath;
+    private static volatile @Nullable HolderLookup.Provider pendingRegistries;
     private static final int REFRESH_TO_ADVENTURE = 2;
     private static final int REFRESH_TO_CREATIVE = 1;
     private static volatile boolean eventsRegistered = false;
 
     private RepairModeManager() {}
 
-    /** 注册 SRE 对局开始/结束事件与离线重连清理：维修员各切一次冒险再切回创造。 */
+    /** 注册 SRE 对局开始/结束事件、服务器启停持久化与离线/跨局重连恢复。 */
     public static void registerEvents() {
         if (eventsRegistered) return;
         eventsRegistered = true;
         try {
+            ServerLifecycleEvents.SERVER_STARTED.register(RepairModeManager::onServerStarted);
             io.wifi.starrailexpress.event.OnGameStarted.EVENT.register(level -> scheduleGameModeRefresh());
             io.wifi.starrailexpress.event.OnGameEnd.EVENT.register((level, game) -> scheduleGameModeRefresh());
             ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
                 ServerPlayer player = handler.getPlayer();
                 if (player == null) return;
-                RepairEntry pending = PENDING_OFFLINE_EXIT_CLEANUP.remove(player.getUUID());
-                if (pending != null) {
-                    applyExitRestoreToPlayer(player, pending);
-                    LOGGER.info("[RepairMode] applied deferred offline exit cleanup for {}", player.getUUID());
-                }
+                tryFlushPendingRestore(player, server);
             });
             ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+                savePendingRestores();
                 GAME_MODE_REFRESH.clear();
                 REFRESH_WAS_FLYING.clear();
-                PENDING_OFFLINE_EXIT_CLEANUP.clear();
+                PENDING_RESTORES.clear();
+                synchronized (PERSIST_LOCK) {
+                    pendingStorePath = null;
+                    pendingRegistries = null;
+                }
             });
         } catch (Throwable t) {
             LOGGER.error("[RepairMode] failed to register game start/end events", t);
         }
+    }
+
+    static void onServerStarted(MinecraftServer server) {
+        if (server == null) return;
+        Path worldRoot = server.getWorldPath(LevelResource.ROOT);
+        bindWorldStore(worldRoot, server.registryAccess());
+    }
+
+    static void bindWorldStore(@Nullable Path worldRoot, @Nullable HolderLookup.Provider registries) {
+        synchronized (PERSIST_LOCK) {
+            PENDING_RESTORES.clear();
+            pendingRegistries = registries;
+            pendingStorePath = worldRoot == null ? null : worldRoot.resolve("data").resolve(PENDING_STORE_FILENAME);
+            loadPendingRestoresLocked();
+        }
+    }
+
+    static void savePendingRestores() {
+        synchronized (PERSIST_LOCK) {
+            savePendingRestoresLocked();
+        }
+    }
+
+    private static void savePendingRestoresLocked() {
+        Path path = pendingStorePath;
+        HolderLookup.Provider registries = pendingRegistries;
+        if (path == null || registries == null) return;
+        try {
+            if (PENDING_RESTORES.isEmpty()) {
+                Files.deleteIfExists(path);
+                return;
+            }
+            Files.createDirectories(path.getParent());
+            CompoundTag root = writePendingMapTag(PENDING_RESTORES, registries);
+            Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
+            NbtIo.writeCompressed(root, tmp);
+            try {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicUnsupported) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Throwable t) {
+            LOGGER.error("[RepairMode] failed to persist pending repair restores to {}", path, t);
+        }
+    }
+
+    private static void loadPendingRestoresLocked() {
+        Path path = pendingStorePath;
+        HolderLookup.Provider registries = pendingRegistries;
+        if (path == null || registries == null || !Files.exists(path)) return;
+        try {
+            CompoundTag root = NbtIo.readCompressed(path, NbtAccounter.create(MAX_PENDING_NBT_BYTES));
+            Map<UUID, PendingRestoreRecord> loaded = readPendingMapTag(root, registries);
+            PENDING_RESTORES.putAll(loaded);
+            if (!loaded.isEmpty()) {
+                LOGGER.info("[RepairMode] loaded {} persisted pending repair restore(s)", loaded.size());
+            }
+        } catch (Throwable t) {
+            LOGGER.error("[RepairMode] failed to load pending repair restores from {}", path, t);
+        }
+    }
+
+    static CompoundTag writePendingMapTag(Map<UUID, PendingRestoreRecord> map, HolderLookup.Provider registries) {
+        CompoundTag root = new CompoundTag();
+        root.putInt("Version", 1);
+        ListTag entries = new ListTag();
+        for (Map.Entry<UUID, PendingRestoreRecord> entry : map.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) continue;
+            CompoundTag tag = entry.getValue().save(registries);
+            tag.putUUID("PlayerId", entry.getKey());
+            entries.add(tag);
+        }
+        root.put("Entries", entries);
+        return root;
+    }
+
+    static Map<UUID, PendingRestoreRecord> readPendingMapTag(CompoundTag root, HolderLookup.Provider registries) {
+        Map<UUID, PendingRestoreRecord> out = new LinkedHashMap<>();
+        if (root == null) return out;
+        ListTag entries = root.getList("Entries", Tag.TAG_COMPOUND);
+        for (int i = 0; i < entries.size(); i++) {
+            CompoundTag tag = entries.getCompound(i);
+            if (!tag.hasUUID("PlayerId")) continue;
+            UUID playerId = tag.getUUID("PlayerId");
+            PendingRestoreRecord record = PendingRestoreRecord.load(tag, registries);
+            if (record != null) {
+                out.put(playerId, record);
+            }
+        }
+        return out;
     }
 
     /** 给当前所有维修员排一次「冒险 → 创造」切换；在之后两个服务端 tick 内完成，避开 SRE 同 tick 的重置。 */
@@ -93,48 +207,62 @@ public final class RepairModeManager {
         }
     }
 
-    /** 每个服务端 tick 推进一步待处理的切换（由 ModTickHandler 调用）。 */
+    /** 每个服务端 tick 推进一步待处理的切换，并在安全大厅阶段完成延后的原背包恢复（由 ModTickHandler 调用）。 */
     public static void tickGameModeRefresh(MinecraftServer server) {
-        if (server == null || GAME_MODE_REFRESH.isEmpty()) return;
-        for (UUID uuid : new ArrayList<>(GAME_MODE_REFRESH.keySet())) {
-            Integer step = GAME_MODE_REFRESH.get(uuid);
-            ServerPlayer player = server.getPlayerList().getPlayer(uuid);
-            // 期间已退出维修模式或离线：exit 已恢复原模式，不再干预
-            if (step == null || player == null || !isRepairer(uuid)) {
-                GAME_MODE_REFRESH.remove(uuid);
-                REFRESH_WAS_FLYING.remove(uuid);
-                continue;
-            }
-            try {
-                if (step == REFRESH_TO_ADVENTURE) {
-                    boolean wasFlying = player.getAbilities().flying;
-                    REFRESH_WAS_FLYING.put(uuid, wasFlying);
-                    player.setGameMode(GameType.ADVENTURE);
-                    if (wasFlying) {
-                        player.getAbilities().mayfly = true;
-                        player.getAbilities().flying = true;
-                        player.onUpdateAbilities();
-                    }
-                    GAME_MODE_REFRESH.put(uuid, REFRESH_TO_CREATIVE);
-                } else {
+        if (server == null) return;
+        if (!GAME_MODE_REFRESH.isEmpty()) {
+            for (UUID uuid : new ArrayList<>(GAME_MODE_REFRESH.keySet())) {
+                Integer step = GAME_MODE_REFRESH.get(uuid);
+                ServerPlayer player = server.getPlayerList().getPlayer(uuid);
+                // 期间已退出维修模式或离线：exit 已恢复原模式，不再干预
+                if (step == null || player == null || !isRepairer(uuid)) {
                     GAME_MODE_REFRESH.remove(uuid);
-                    boolean wasFlying = Boolean.TRUE.equals(REFRESH_WAS_FLYING.remove(uuid));
-                    player.setGameMode(GameType.CREATIVE);
-                    if (wasFlying) {
-                        player.getAbilities().mayfly = true;
-                        player.getAbilities().flying = true;
-                        player.onUpdateAbilities();
+                    REFRESH_WAS_FLYING.remove(uuid);
+                    continue;
+                }
+                try {
+                    if (step == REFRESH_TO_ADVENTURE) {
+                        boolean wasFlying = player.getAbilities().flying;
+                        REFRESH_WAS_FLYING.put(uuid, wasFlying);
+                        player.setGameMode(GameType.ADVENTURE);
+                        if (wasFlying) {
+                            player.getAbilities().mayfly = true;
+                            player.getAbilities().flying = true;
+                            player.onUpdateAbilities();
+                        }
+                        GAME_MODE_REFRESH.put(uuid, REFRESH_TO_CREATIVE);
+                    } else {
+                        GAME_MODE_REFRESH.remove(uuid);
+                        boolean wasFlying = Boolean.TRUE.equals(REFRESH_WAS_FLYING.remove(uuid));
+                        player.setGameMode(GameType.CREATIVE);
+                        if (wasFlying) {
+                            player.getAbilities().mayfly = true;
+                            player.getAbilities().flying = true;
+                            player.onUpdateAbilities();
+                        }
+                    }
+                } catch (Throwable t) {
+                    GAME_MODE_REFRESH.remove(uuid);
+                    REFRESH_WAS_FLYING.remove(uuid);
+                    LOGGER.warn("[RepairMode] game mode refresh failed for {}", uuid, t);
+                    try {
+                        player.setGameMode(GameType.CREATIVE);
+                    } catch (Throwable ignored) {
+                        // 已记录上面的失败
                     }
                 }
-            } catch (Throwable t) {
-                GAME_MODE_REFRESH.remove(uuid);
-                REFRESH_WAS_FLYING.remove(uuid);
-                LOGGER.warn("[RepairMode] game mode refresh failed for {}", uuid, t);
-                try {
-                    player.setGameMode(GameType.CREATIVE);
-                } catch (Throwable ignored) {
-                    // 已记录上面的失败
-                }
+            }
+        }
+        tickPendingRestores(server);
+    }
+
+    private static void tickPendingRestores(MinecraftServer server) {
+        if (PENDING_RESTORES.isEmpty()) return;
+        if (SREGameModeBase.isAnySreGameStartingOrRunning(server)) return;
+        for (UUID uuid : new ArrayList<>(PENDING_RESTORES.keySet())) {
+            ServerPlayer player = server.getPlayerList().getPlayer(uuid);
+            if (player != null) {
+                tryFlushPendingRestore(player, server);
             }
         }
     }
@@ -161,7 +289,43 @@ public final class RepairModeManager {
         }
     }
 
-    private static final class InventorySnapshot {
+    static final class PendingRestoreRecord {
+        final GameType priorGameType;
+        final boolean needsCreativeRevoke;
+        final InventorySnapshot inventorySnapshot;
+
+        PendingRestoreRecord(GameType priorGameType, boolean needsCreativeRevoke, InventorySnapshot inventorySnapshot) {
+            this.priorGameType = sanitizeTargetGameType(priorGameType);
+            this.needsCreativeRevoke = needsCreativeRevoke;
+            this.inventorySnapshot = inventorySnapshot;
+        }
+
+        PendingRestoreRecord withCreativeRevoked() {
+            return new PendingRestoreRecord(priorGameType, false, inventorySnapshot);
+        }
+
+        CompoundTag save(HolderLookup.Provider registries) {
+            CompoundTag tag = new CompoundTag();
+            tag.putString("PriorGameType", priorGameType.getName());
+            tag.putBoolean("NeedsCreativeRevoke", needsCreativeRevoke);
+            if (inventorySnapshot != null) {
+                tag.put("Snapshot", inventorySnapshot.save(registries));
+            }
+            return tag;
+        }
+
+        static @Nullable PendingRestoreRecord load(CompoundTag tag, HolderLookup.Provider registries) {
+            if (tag == null) return null;
+            GameType prior = sanitizeTargetGameType(GameType.byName(tag.getString("PriorGameType"), GameType.ADVENTURE));
+            boolean needsRevoke = tag.getBoolean("NeedsCreativeRevoke");
+            InventorySnapshot snapshot = tag.contains("Snapshot", Tag.TAG_COMPOUND)
+                    ? InventorySnapshot.load(tag.getCompound("Snapshot"), registries)
+                    : null;
+            return new PendingRestoreRecord(prior, needsRevoke, snapshot);
+        }
+    }
+
+    static final class InventorySnapshot {
         final List<ItemStack> items;
         final List<ItemStack> armor;
         final List<ItemStack> offhand;
@@ -169,8 +333,8 @@ public final class RepairModeManager {
         final ItemStack carried;
         final List<MobEffectInstance> effects;
 
-        private InventorySnapshot(List<ItemStack> items, List<ItemStack> armor, List<ItemStack> offhand,
-                                  Map<ResourceLocation, ItemStack> extraSlots, ItemStack carried, List<MobEffectInstance> effects) {
+        InventorySnapshot(List<ItemStack> items, List<ItemStack> armor, List<ItemStack> offhand,
+                          Map<ResourceLocation, ItemStack> extraSlots, ItemStack carried, List<MobEffectInstance> effects) {
             this.items = items;
             this.armor = armor;
             this.offhand = offhand;
@@ -193,7 +357,7 @@ public final class RepairModeManager {
             for (ItemStack s : inv.offhand) {
                 offhand.add(s == null ? ItemStack.EMPTY : s.copy());
             }
-            Map<ResourceLocation, ItemStack> extra = new java.util.LinkedHashMap<>();
+            Map<ResourceLocation, ItemStack> extra = new LinkedHashMap<>();
             ExtraSlotComponent extraComponent = ExtraSlotComponent.KEY.get(player);
             extraComponent.SLOTS.forEach((key, stack) -> {
                 if (key != null && stack != null && !stack.isEmpty()) extra.put(key, stack.copy());
@@ -217,11 +381,9 @@ public final class RepairModeManager {
             return new InventorySnapshot(items, armor, offhand, extra, carried, effects);
         }
 
-        void restore(ServerPlayer player) {
+        /** Restores items, extra slots, carried stack, and effects unconditionally (caller checks lobby safety). */
+        void applyToPlayer(ServerPlayer player) {
             clearPlayerInventoryAndEffects(player);
-            if (SREGameModeBase.isAnySreGameStartingOrRunning(player.getServer())) {
-                return;
-            }
             Inventory inv = player.getInventory();
             for (int i = 0; i < Math.min(items.size(), inv.items.size()); i++) {
                 inv.items.set(i, items.get(i).copy());
@@ -242,6 +404,106 @@ public final class RepairModeManager {
             }
             player.inventoryMenu.broadcastChanges();
         }
+
+        CompoundTag save(HolderLookup.Provider registries) {
+            CompoundTag tag = new CompoundTag();
+            tag.putInt("ItemsSize", items.size());
+            tag.put("Items", saveSlotList(items, registries));
+            tag.putInt("ArmorSize", armor.size());
+            tag.put("Armor", saveSlotList(armor, registries));
+            tag.putInt("OffhandSize", offhand.size());
+            tag.put("Offhand", saveSlotList(offhand, registries));
+            ListTag extraList = new ListTag();
+            extraSlots.forEach((key, stack) -> {
+                if (key != null && stack != null && !stack.isEmpty()) {
+                    CompoundTag entry = new CompoundTag();
+                    entry.putString("Key", key.toString());
+                    entry.put("Item", stack.save(registries));
+                    extraList.add(entry);
+                }
+            });
+            tag.put("ExtraSlots", extraList);
+            if (carried != null && !carried.isEmpty()) {
+                tag.put("Carried", carried.save(registries));
+            }
+            ListTag effectList = new ListTag();
+            for (MobEffectInstance effect : effects) {
+                if (effect != null) {
+                    effectList.add(effect.save());
+                }
+            }
+            tag.put("Effects", effectList);
+            return tag;
+        }
+
+        static InventorySnapshot load(CompoundTag tag, HolderLookup.Provider registries) {
+            List<ItemStack> items = loadSlotList(tag.getList("Items", Tag.TAG_COMPOUND),
+                    Math.max(36, tag.getInt("ItemsSize")), registries);
+            List<ItemStack> armor = loadSlotList(tag.getList("Armor", Tag.TAG_COMPOUND),
+                    Math.max(4, tag.getInt("ArmorSize")), registries);
+            List<ItemStack> offhand = loadSlotList(tag.getList("Offhand", Tag.TAG_COMPOUND),
+                    Math.max(1, tag.getInt("OffhandSize")), registries);
+            Map<ResourceLocation, ItemStack> extra = new LinkedHashMap<>();
+            ListTag extraList = tag.getList("ExtraSlots", Tag.TAG_COMPOUND);
+            for (int i = 0; i < extraList.size(); i++) {
+                CompoundTag entry = extraList.getCompound(i);
+                ResourceLocation key = ResourceLocation.tryParse(entry.getString("Key"));
+                if (key != null && entry.contains("Item", Tag.TAG_COMPOUND)) {
+                    ItemStack parsed = ItemStack.parseOptional(registries, entry.getCompound("Item"));
+                    if (!parsed.isEmpty()) {
+                        extra.put(key, parsed);
+                    }
+                }
+            }
+            ItemStack carried = tag.contains("Carried", Tag.TAG_COMPOUND)
+                    ? ItemStack.parseOptional(registries, tag.getCompound("Carried"))
+                    : ItemStack.EMPTY;
+            List<MobEffectInstance> effects = new ArrayList<>();
+            ListTag effectList = tag.getList("Effects", Tag.TAG_COMPOUND);
+            for (int i = 0; i < effectList.size(); i++) {
+                MobEffectInstance effect = MobEffectInstance.load(effectList.getCompound(i));
+                if (effect != null) {
+                    effects.add(effect);
+                }
+            }
+            return new InventorySnapshot(items, armor, offhand, extra, carried, effects);
+        }
+
+        private static ListTag saveSlotList(List<ItemStack> stacks, HolderLookup.Provider registries) {
+            ListTag list = new ListTag();
+            for (int i = 0; i < stacks.size(); i++) {
+                ItemStack stack = stacks.get(i);
+                if (stack != null && !stack.isEmpty()) {
+                    CompoundTag entry = new CompoundTag();
+                    entry.putInt("Slot", i);
+                    entry.put("Item", stack.save(registries));
+                    list.add(entry);
+                }
+            }
+            return list;
+        }
+
+        private static List<ItemStack> loadSlotList(ListTag list, int size, HolderLookup.Provider registries) {
+            int bounded = Math.min(Math.max(size, 0), 256);
+            List<ItemStack> result = new ArrayList<>(bounded);
+            for (int i = 0; i < bounded; i++) {
+                result.add(ItemStack.EMPTY);
+            }
+            for (int i = 0; i < list.size(); i++) {
+                CompoundTag entry = list.getCompound(i);
+                int slot = entry.getInt("Slot");
+                if (slot >= 0 && slot < result.size() && entry.contains("Item", Tag.TAG_COMPOUND)) {
+                    result.set(slot, ItemStack.parseOptional(registries, entry.getCompound("Item")));
+                }
+            }
+            return result;
+        }
+    }
+
+    private static GameType sanitizeTargetGameType(@Nullable GameType prior) {
+        return (prior == null || prior == GameType.SPECTATOR || prior == GameType.CREATIVE)
+                ? GameType.ADVENTURE
+                : prior;
     }
 
     private static void clearPlayerInventoryAndEffects(ServerPlayer player) {
@@ -259,23 +521,51 @@ public final class RepairModeManager {
         }
     }
 
-    private static void applyExitRestoreToPlayer(ServerPlayer player, RepairEntry entry) {
-        if (player == null || entry == null) return;
+    private static boolean canRestoreInventoryNow(ServerPlayer player, @Nullable MinecraftServer server) {
+        if (player == null) return false;
+        if (SREGameModeBase.isAnySreGameStartingOrRunning(server)) return false;
+        if (player.isSpectator() || EliminatedRestAreaService.isResting(player) || isPlayerEliminatedSafe(player)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Applies any pending repair exit cleanup to {@code player}:
+     * 1. If creative revocation was still pending (offline exit), immediately clears repair items and restores gameMode.
+     * 2. Only restores and consumes the pre-repair inventory snapshot once in a safe lobby phase.
+     */
+    private static boolean tryFlushPendingRestore(ServerPlayer player, @Nullable MinecraftServer server) {
+        if (player == null) return false;
+        UUID uuid = player.getUUID();
+        PendingRestoreRecord pending = PENDING_RESTORES.get(uuid);
+        if (pending == null) return false;
+
         try {
-            if (entry.inventorySnapshot != null) {
-                entry.inventorySnapshot.restore(player);
-            } else {
+            if (pending.needsCreativeRevoke) {
                 clearPlayerInventoryAndEffects(player);
+                player.setGameMode(pending.priorGameType);
+                com.habitrain.core.network.RepairModeSyncPayload.sendToPlayer(player, false);
+                pending = pending.withCreativeRevoked();
+                PENDING_RESTORES.put(uuid, pending);
+                savePendingRestores();
+                LOGGER.info("[RepairMode] revoked creative & cleared repair inventory on join for {}", uuid);
             }
-            GameType targetMode = (entry.priorGameType == null
-                    || entry.priorGameType == GameType.SPECTATOR
-                    || entry.priorGameType == GameType.CREATIVE)
-                    ? GameType.ADVENTURE
-                    : entry.priorGameType;
-            player.setGameMode(targetMode);
-            com.habitrain.core.network.RepairModeSyncPayload.sendToPlayer(player, false);
+
+            if (!canRestoreInventoryNow(player, server)) {
+                return false;
+            }
+
+            if (pending.inventorySnapshot != null) {
+                pending.inventorySnapshot.applyToPlayer(player);
+            }
+            PENDING_RESTORES.remove(uuid, pending);
+            savePendingRestores();
+            LOGGER.info("[RepairMode] restored deferred pre-repair inventory in lobby for {}", uuid);
+            return true;
         } catch (Throwable t) {
-            LOGGER.warn("[RepairMode] applyExitRestoreToPlayer failed for {}", player.getUUID(), t);
+            LOGGER.warn("[RepairMode] tryFlushPendingRestore failed for {}", uuid, t);
+            return false;
         }
     }
 
@@ -325,6 +615,14 @@ public final class RepairModeManager {
             return false;
         }
 
+        // 如果玩家存在尚未消耗的大厅延后恢复记录，先恢复再截屏，避免用空背包覆盖原有快照
+        if (PENDING_RESTORES.containsKey(uuid)) {
+            if (!tryFlushPendingRestore(player, player.getServer())) {
+                LOGGER.warn("[RepairMode] refused enter for {}: pending pre-repair inventory restore not yet flushed", uuid);
+                return false;
+            }
+        }
+
         InventorySnapshot snapshot = InventorySnapshot.captureAndClear(player);
 
         // 创造模式便于修图；失败则恢复参与状态与背包，不登记维修员
@@ -333,7 +631,7 @@ public final class RepairModeManager {
         } catch (Throwable t) {
             LOGGER.error("[RepairMode] setGameMode(CREATIVE) failed for {}; abort enter", uuid, t);
             try {
-                snapshot.restore(player);
+                snapshot.applyToPlayer(player);
             } catch (Throwable ignored) {
             }
             try {
@@ -345,7 +643,6 @@ public final class RepairModeManager {
             return false;
         }
 
-        PENDING_OFFLINE_EXIT_CLEANUP.remove(uuid);
         REPAIRS.put(uuid, new RepairEntry(player.getGameProfile().getName(), mapId, priorParticipating,
                 priorGameType, level.dimension(), snapshot));
         LOGGER.info("[RepairMode] {} entered repair mode, locking map={}", uuid, mapId);
@@ -402,24 +699,40 @@ public final class RepairModeManager {
                     uuid, entry.participationDimension.location());
             return false;
         }
-        // 恢复原游戏模式与背包（在线立即执行；离线登记待下次登录清理创造背包并恢复模式）
+        // 恢复原游戏模式与背包：
+        // - 在线且处于安全大厅：立即清创造背包、切回原模式并恢复原背包快照；
+        // - 在线但正处于对局中：立即收回创造权限并清维修所得，将原背包快照保留至安全大厅再恢复并持久化；
+        // - 离线：登记为待恢复记录并持久化，跨重启保留至下次登录收回创造并在安全大厅恢复原背包。
+        GameType safePriorGameType = sanitizeTargetGameType(entry.priorGameType);
         ServerPlayer online = server != null ? server.getPlayerList().getPlayer(uuid) : null;
         if (online != null) {
             try {
-                if (entry.inventorySnapshot != null) {
-                    entry.inventorySnapshot.restore(online);
-                } else {
-                    clearPlayerInventoryAndEffects(online);
-                }
-                online.setGameMode(entry.priorGameType);
+                clearPlayerInventoryAndEffects(online);
+                online.setGameMode(safePriorGameType);
             } catch (Throwable t) {
                 LOGGER.warn("[RepairMode] restore gameMode failed for {}", uuid, t);
                 return false;
             }
             // 同步到本机客户端：恢复开局黑场/转场与结尾动画
             com.habitrain.core.network.RepairModeSyncPayload.sendToPlayer(online, false);
+            if (canRestoreInventoryNow(online, server)) {
+                if (entry.inventorySnapshot != null) {
+                    try {
+                        entry.inventorySnapshot.applyToPlayer(online);
+                    } catch (Throwable t) {
+                        LOGGER.warn("[RepairMode] immediate inventory restore failed for {}, deferring", uuid, t);
+                        PENDING_RESTORES.put(uuid, new PendingRestoreRecord(safePriorGameType, false, entry.inventorySnapshot));
+                        savePendingRestores();
+                    }
+                }
+            } else if (entry.inventorySnapshot != null) {
+                PENDING_RESTORES.put(uuid, new PendingRestoreRecord(safePriorGameType, false, entry.inventorySnapshot));
+                savePendingRestores();
+                LOGGER.info("[RepairMode] match active: revoked creative for {} and deferred inventory restore until lobby", uuid);
+            }
         } else {
-            PENDING_OFFLINE_EXIT_CLEANUP.put(uuid, entry);
+            PENDING_RESTORES.put(uuid, new PendingRestoreRecord(safePriorGameType, true, entry.inventorySnapshot));
+            savePendingRestores();
         }
         REPAIRS.remove(uuid, entry);
         GAME_MODE_REFRESH.remove(uuid);
@@ -455,6 +768,7 @@ public final class RepairModeManager {
         for (UUID uuid : all) {
             exit(uuid, level);
         }
+        savePendingRestores();
         GAME_MODE_REFRESH.clear();
         REFRESH_WAS_FLYING.clear();
     }
@@ -528,5 +842,89 @@ public final class RepairModeManager {
             LOGGER.warn("[RepairMode] restore participation failed in {}", source, t);
             return false;
         }
+    }
+
+    /**
+     * Pure testable deferred-restore state machine mirroring {@link #exit} / {@link #tryFlushPendingRestore}
+     * for unit tests covering online cancel during match, offline cross-match reconnect, and server restart.
+     */
+    static final class DeferredRestoreCoordinator<S> {
+        record Pending<S>(GameType priorGameType, boolean needsCreativeRevoke, S snapshot) {}
+
+        interface PlayerPort<S> {
+            void clearRepairItemsAndEffects();
+            void setGameMode(GameType mode);
+            void applySnapshot(S snapshot);
+        }
+
+        private final Map<UUID, Pending<S>> pending = new LinkedHashMap<>();
+
+        void onExit(UUID playerId, GameType priorGameType, S snapshot,
+                    @Nullable PlayerPort<S> onlinePlayer, boolean matchActive) {
+            GameType safeMode = sanitizeTargetGameType(priorGameType);
+            if (onlinePlayer != null) {
+                onlinePlayer.clearRepairItemsAndEffects();
+                onlinePlayer.setGameMode(safeMode);
+                if (!matchActive) {
+                    onlinePlayer.applySnapshot(snapshot);
+                    pending.remove(playerId);
+                } else {
+                    pending.put(playerId, new Pending<>(safeMode, false, snapshot));
+                }
+            } else {
+                pending.put(playerId, new Pending<>(safeMode, true, snapshot));
+            }
+        }
+
+        boolean flushIfReady(UUID playerId, PlayerPort<S> onlinePlayer, boolean matchActive) {
+            Pending<S> record = pending.get(playerId);
+            if (record == null) return false;
+            if (record.needsCreativeRevoke()) {
+                onlinePlayer.clearRepairItemsAndEffects();
+                onlinePlayer.setGameMode(record.priorGameType());
+                record = new Pending<>(record.priorGameType(), false, record.snapshot());
+                pending.put(playerId, record);
+            }
+            if (matchActive) {
+                return false;
+            }
+            onlinePlayer.applySnapshot(record.snapshot());
+            pending.remove(playerId);
+            return true;
+        }
+
+        boolean hasPending(UUID playerId) {
+            return pending.containsKey(playerId);
+        }
+
+        Map<UUID, Pending<S>> exportSnapshot() {
+            return Map.copyOf(pending);
+        }
+
+        void clearInMemory() {
+            pending.clear();
+        }
+
+        void importSnapshot(Map<UUID, Pending<S>> loaded) {
+            pending.clear();
+            pending.putAll(loaded);
+        }
+    }
+
+    static boolean hasPendingRestoreForTest(UUID playerId) {
+        return playerId != null && PENDING_RESTORES.containsKey(playerId);
+    }
+
+    static @Nullable PendingRestoreRecord peekPendingRestoreForTest(UUID playerId) {
+        return playerId == null ? null : PENDING_RESTORES.get(playerId);
+    }
+
+    static void putPendingRestoreForTest(UUID playerId, PendingRestoreRecord record) {
+        PENDING_RESTORES.put(playerId, record);
+        savePendingRestores();
+    }
+
+    static void clearPendingInMemoryForTest() {
+        PENDING_RESTORES.clear();
     }
 }

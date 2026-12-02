@@ -31,6 +31,7 @@ public final class GreedPouchItem {
     public static final int CAPACITY = 32;
     public static final String TAG_GREED_POUCH = "habitrain_greed_pouch";
     public static final String TAG_GREED_OWNER = "habitrain_greed_owner";
+    public static final String TAG_GREED_ROUND = "habitrain_greed_round";
     public static final String TAG_GREED_CONTENTS = "habitrain_greed_contents";
     /** Marks an item transferred by the upstream Thief's "steal" skill. */
     public static final String TAG_STOLEN_BY_THIEF = "habitrain_stolen_by_thief";
@@ -38,6 +39,10 @@ public final class GreedPouchItem {
     private GreedPouchItem() {}
 
     public static ItemStack createBoundPouch(Player owner) {
+        return createBoundPouch(owner, null);
+    }
+
+    public static ItemStack createBoundPouch(Player owner, @Nullable String roundId) {
         ItemStack stack = new ItemStack(Items.BUNDLE, 1);
         stack.set(DataComponents.CUSTOM_NAME, Component.translatable("item.habitrain_core.greed_pouch"));
         stack.set(DataComponents.LORE, new ItemLore(List.of(
@@ -56,9 +61,43 @@ public final class GreedPouchItem {
             CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
             tag.putBoolean(TAG_GREED_POUCH, true);
             tag.putString(TAG_GREED_OWNER, id);
+            if (roundId != null && !roundId.isBlank()) {
+                tag.putString(TAG_GREED_ROUND, roundId);
+            }
             stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        } else if (roundId != null && !roundId.isBlank()) {
+            setRoundId(stack, roundId);
         }
         return stack;
+    }
+
+    @SuppressWarnings("deprecation")
+    public static @Nullable String getRoundId(@Nullable ItemStack stack) {
+        if (!isGreedPouch(stack)) return null;
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        if (data == null) return null;
+        CompoundTag tag = data.getUnsafe();
+        if (!tag.contains(TAG_GREED_ROUND)) return null;
+        String value = tag.getString(TAG_GREED_ROUND);
+        return value.isBlank() ? null : value;
+    }
+
+    public static void setRoundId(@Nullable ItemStack stack, @Nullable String roundId) {
+        if (!isGreedPouch(stack)) return;
+        CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+        if (roundId == null || roundId.isBlank()) {
+            tag.remove(TAG_GREED_ROUND);
+        } else {
+            tag.putString(TAG_GREED_ROUND, roundId);
+        }
+        stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+    }
+
+    public static boolean isBoundPouchForRound(@Nullable Player player, @Nullable ItemStack stack,
+                                               @Nullable String roundId) {
+        if (!isBoundPouchOf(player, stack)) return false;
+        if (roundId == null || roundId.isBlank()) return true;
+        return roundId.equals(getRoundId(stack));
     }
 
     public static boolean isGreedPouch(@Nullable ItemStack stack) {

@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 final class ReplayMp4Writer implements ReplayVideoWriter {
     static final class FfmpegTimeoutException extends IOException {
         FfmpegTimeoutException(String message) { super(message); }
+        FfmpegTimeoutException(String message, Throwable cause) { super(message, cause); }
     }
 
     static final class FfmpegProcessException extends IOException {
@@ -37,18 +38,30 @@ final class ReplayMp4Writer implements ReplayVideoWriter {
     private static final int MAX_LOG_BYTES = 16 * 1024;
     private static final long MIN_FINISH_TIMEOUT_SECONDS = 120L;
     private static final long MAX_FINISH_TIMEOUT_SECONDS = 600L;
+    private static final long DEFAULT_WRITE_STALL_TIMEOUT_MS = 30_000L;
 
     private final Process process;
+    private final OutputStream rawVideoOut;
     private final OutputStream videoOut;
     private final Thread logDrainThread;
+    private final Thread stallWatchdog;
     private final ByteArrayOutputStream logBuffer = new ByteArrayOutputStream(1024);
     private final @Nullable Path tempAudioPcm;
     private final boolean deleteAudioOnClose;
     private final int expectedBytes;
     private final int width;
+    private final long writeStallTimeoutNs;
+    private final long finishTimeoutOverrideMs;
     private int writtenFrames;
-    private boolean finished;
-    private boolean closed;
+    private volatile boolean aborted;
+    private volatile boolean finished;
+    private volatile boolean closed;
+    private final java.util.concurrent.atomic.AtomicBoolean writeInProgress = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicLong writeStartNs = new java.util.concurrent.atomic.AtomicLong(0L);
+    private final java.util.concurrent.atomic.AtomicBoolean writeTimedOut = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean finishInProgress = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicLong finishDeadlineNs = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+    private final java.util.concurrent.atomic.AtomicBoolean finishTimedOut = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     ReplayMp4Writer(Path ffmpegExecutable, Path path, int width, int height, int fps) throws IOException {
         this(ffmpegExecutable, path, width, height, fps, (short[]) null, ReplayExportQuality.DEFAULT);
@@ -102,8 +115,12 @@ final class ReplayMp4Writer implements ReplayVideoWriter {
             this.tempAudioPcm = preMixedAudioPcmFile;
             this.deleteAudioOnClose = deleteAudioOnClose;
             this.process = started;
-            this.videoOut = new BufferedOutputStream(started.getOutputStream(), 256 * 1024);
+            this.rawVideoOut = started.getOutputStream();
+            this.videoOut = new BufferedOutputStream(this.rawVideoOut, 256 * 1024);
+            this.writeStallTimeoutNs = TimeUnit.MILLISECONDS.toNanos(DEFAULT_WRITE_STALL_TIMEOUT_MS);
+            this.finishTimeoutOverrideMs = -1L;
             this.logDrainThread = Thread.ofPlatform().daemon().name("habitrain-ffmpeg-log").start(this::drainOutput);
+            this.stallWatchdog = startStallWatchdog();
         } catch (IOException | RuntimeException | Error failure) {
             if (started != null) {
                 started.destroyForcibly();
@@ -112,6 +129,62 @@ final class ReplayMp4Writer implements ReplayVideoWriter {
             if (deleteAudioOnClose) deleteQuietly(preMixedAudioPcmFile);
             throw failure;
         }
+    }
+
+    /** Test constructor accepting a controllable {@link Process} stub and short stall/finish timeouts. */
+    ReplayMp4Writer(Process process, int width, int height,
+                    @Nullable Path tempAudioPcm, boolean deleteAudioOnClose, boolean bgra,
+                    long writeStallTimeoutMs, long finishTimeoutMs) {
+        this.process = Objects.requireNonNull(process, "process");
+        this.width = width;
+        this.expectedBytes = Math.multiplyExact(Math.multiplyExact(width, height), bgra ? 4 : 3);
+        this.tempAudioPcm = tempAudioPcm;
+        this.deleteAudioOnClose = deleteAudioOnClose;
+        this.rawVideoOut = process.getOutputStream();
+        this.videoOut = new BufferedOutputStream(this.rawVideoOut, 256 * 1024);
+        this.writeStallTimeoutNs = TimeUnit.MILLISECONDS.toNanos(Math.max(50L, writeStallTimeoutMs));
+        this.finishTimeoutOverrideMs = Math.max(50L, finishTimeoutMs);
+        this.logDrainThread = Thread.ofPlatform().daemon().name("habitrain-ffmpeg-log").start(this::drainOutput);
+        this.stallWatchdog = startStallWatchdog();
+    }
+
+    private Thread startStallWatchdog() {
+        return Thread.ofPlatform().daemon().name("habitrain-ffmpeg-watchdog").start(() -> {
+            long pollMs = Math.clamp(TimeUnit.NANOSECONDS.toMillis(writeStallTimeoutNs) / 4L, 20L, 250L);
+            while (!closed && !aborted) {
+                long now = System.nanoTime();
+                if (writeInProgress.get() && now - writeStartNs.get() >= writeStallTimeoutNs) {
+                    if (writeTimedOut.compareAndSet(false, true)) {
+                        forceBreakPipeAsync();
+                    }
+                    return;
+                }
+                if (finishInProgress.get() && now >= finishDeadlineNs.get()) {
+                    if (finishTimedOut.compareAndSet(false, true)) {
+                        forceBreakPipeAsync();
+                    }
+                    return;
+                }
+                try {
+                    Thread.sleep(pollMs);
+                } catch (InterruptedException ignored) {
+                    if (closed || aborted) return;
+                }
+            }
+        });
+    }
+
+    private void forceBreakPipeAsync() {
+        try {
+            process.destroyForcibly();
+        } catch (Throwable ignored) {}
+        Thread.ofPlatform().daemon().name("habitrain-ffmpeg-abort").start(() -> {
+            try {
+                rawVideoOut.close();
+            } catch (Throwable ignored) {}
+            awaitProcessExitUninterruptibly(process, 3_000L);
+            joinUninterruptibly(logDrainThread, 1_000L);
+        });
     }
 
     private static @Nullable Path writeTempPcmIfPresent(Path outputPath, @Nullable short[] soundtrackStereo48k) throws IOException {
@@ -260,10 +333,21 @@ final class ReplayMp4Writer implements ReplayVideoWriter {
         if (bottomUpBgr.length != expectedBytes) {
             throw new IOException("Unexpected video frame size: " + bottomUpBgr.length + " != " + expectedBytes);
         }
+        if (aborted) {
+            throw new IOException("FFmpeg export aborted");
+        }
+        writeStartNs.set(System.nanoTime());
+        writeInProgress.set(true);
         try {
             videoOut.write(bottomUpBgr);
             writtenFrames++;
         } catch (IOException writeFailure) {
+            if (writeTimedOut.get()) {
+                throw new FfmpegTimeoutException("Timed out waiting for FFmpeg to read video frame", writeFailure);
+            }
+            if (aborted) {
+                throw new IOException("FFmpeg export aborted", writeFailure);
+            }
             waitBrieflyForLog();
             String details = capturedLog();
             if (!details.isEmpty()) {
@@ -273,6 +357,8 @@ final class ReplayMp4Writer implements ReplayVideoWriter {
                 throw new FfmpegProcessException("FFmpeg exited early with code " + process.exitValue(), writeFailure);
             }
             throw writeFailure;
+        } finally {
+            writeInProgress.set(false);
         }
     }
 
@@ -280,68 +366,103 @@ final class ReplayMp4Writer implements ReplayVideoWriter {
     public void finish() throws IOException {
         if (finished) return;
         finished = true;
-        try {
-            videoOut.flush();
-            videoOut.close();
-        } catch (IOException closeFailure) {
-            waitBrieflyForLog();
-            String details = capturedLog();
-            if (!details.isEmpty()) {
-                throw new FfmpegProcessException("FFmpeg input close failed: " + details, closeFailure);
-            }
-            throw closeFailure;
+        if (aborted) {
+            throw new IOException("FFmpeg export aborted");
         }
-        int exitCode;
-        long timeoutSeconds = finishTimeoutSeconds(writtenFrames, width);
-        long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+        long timeoutMs = finishTimeoutOverrideMs > 0L
+                ? finishTimeoutOverrideMs
+                : TimeUnit.SECONDS.toMillis(finishTimeoutSeconds(writtenFrames, width));
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        finishDeadlineNs.set(deadlineNs);
+        finishInProgress.set(true);
         try {
-            boolean exited = false;
-            while (true) {
-                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
-                if (remainingMs <= 0L) break;
-                if (process.waitFor(Math.min(1000L, remainingMs), TimeUnit.MILLISECONDS)) {
-                    exited = true;
-                    break;
+            try {
+                videoOut.flush();
+                videoOut.close();
+            } catch (IOException closeFailure) {
+                if (finishTimedOut.get()) {
+                    throw new FfmpegTimeoutException("Timed out after " + timeoutMs + "ms flushing FFmpeg input", closeFailure);
                 }
+                if (aborted) {
+                    throw new IOException("FFmpeg export aborted", closeFailure);
+                }
+                waitBrieflyForLog();
+                String details = capturedLog();
+                if (!details.isEmpty()) {
+                    throw new FfmpegProcessException("FFmpeg input close failed: " + details, closeFailure);
+                }
+                throw closeFailure;
             }
-            if (!exited) {
+            int exitCode;
+            try {
+                boolean exited = false;
+                while (!aborted) {
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime());
+                    if (remainingMs <= 0L) break;
+                    if (process.waitFor(Math.min(1000L, remainingMs), TimeUnit.MILLISECONDS)) {
+                        exited = true;
+                        break;
+                    }
+                }
+                if (aborted) {
+                    throw new IOException("FFmpeg export aborted");
+                }
+                if (!exited) {
+                    finishTimedOut.set(true);
+                    process.destroyForcibly();
+                    process.waitFor(3, TimeUnit.SECONDS);
+                    throw new FfmpegTimeoutException("Timed out after " + timeoutMs + "ms waiting for FFmpeg to finalize MP4");
+                }
+                exitCode = process.exitValue();
+                logDrainThread.join(3000);
+            } catch (InterruptedException interrupted) {
                 process.destroyForcibly();
-                process.waitFor(3, TimeUnit.SECONDS);
-                throw new FfmpegTimeoutException("Timed out after " + timeoutSeconds + "s waiting for FFmpeg to finalize MP4");
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while waiting for FFmpeg to finalize MP4", interrupted);
             }
-            exitCode = process.exitValue();
-            logDrainThread.join(3000);
-        } catch (InterruptedException interrupted) {
-            process.destroyForcibly();
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted while waiting for FFmpeg to finalize MP4", interrupted);
-        }
-        if (exitCode != 0) {
-            String details = capturedLog();
-            throw new FfmpegProcessException("FFmpeg exited with code " + exitCode
-                    + (details.isEmpty() ? "" : ": " + details));
+            if (exitCode != 0) {
+                String details = capturedLog();
+                throw new FfmpegProcessException("FFmpeg exited with code " + exitCode
+                        + (details.isEmpty() ? "" : ": " + details));
+            }
+        } finally {
+            finishInProgress.set(false);
         }
     }
 
     @Override
     public void abort() {
-        try {
-            videoOut.close();
-        } catch (IOException ignored) {}
-        process.destroyForcibly();
+        if (aborted) return;
+        aborted = true;
+        stallWatchdog.interrupt();
+        // Destroy subprocess FIRST and hand pipe close + process reap to a daemon thread
+        // so cancelling from the client UI thread never blocks on a full stdin pipe or flush().
+        forceBreakPipeAsync();
     }
 
     @Override
     public void close() throws IOException {
         if (closed) return;
         closed = true;
+        stallWatchdog.interrupt();
         boolean wasInterrupted = Thread.interrupted();
         try {
-            try {
-                videoOut.close();
-            } catch (IOException ignored) {}
-            if (process.isAlive()) {
-                process.destroyForcibly();
+            if (aborted || !finished) {
+                // Kill subprocess before closing raw stdin (skipping BufferedOutputStream.flush)
+                // so abnormal/cancelled teardown cannot block on a stalled FFmpeg pipe.
+                if (process.isAlive()) {
+                    process.destroyForcibly();
+                }
+                try {
+                    rawVideoOut.close();
+                } catch (IOException ignored) {}
+            } else {
+                try {
+                    rawVideoOut.close();
+                } catch (IOException ignored) {}
+                if (process.isAlive()) {
+                    process.destroyForcibly();
+                }
             }
             awaitProcessExitUninterruptibly(process, 3_000L);
             joinUninterruptibly(logDrainThread, 1_000L);

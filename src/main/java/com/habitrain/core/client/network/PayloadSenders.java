@@ -65,9 +65,15 @@ public final class PayloadSenders {
     /** Uploads a normalized map-vote PNG. Returns false when no play connection exists. */
     public static boolean sendMapVotePreviewUpload(String mapId, String previousPreviewPath,
                                                    byte[] pngBytes) {
+        return sendMapVotePreviewUpload(0L, mapId, previousPreviewPath, pngBytes);
+    }
+
+    /** Uploads a request-correlated map-vote PNG. Returns false when no play connection exists. */
+    public static boolean sendMapVotePreviewUpload(long requestId, String mapId, String previousPreviewPath,
+                                                   byte[] pngBytes) {
         if (Minecraft.getInstance().getConnection() == null) return false;
         ClientPlayNetworking.send(new com.habitrain.core.network.MapVotePreviewUploadPayload(
-                mapId, previousPreviewPath, pngBytes));
+                requestId, mapId, previousPreviewPath, pngBytes));
         return true;
     }
 

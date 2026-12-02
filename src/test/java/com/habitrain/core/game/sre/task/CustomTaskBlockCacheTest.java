@@ -135,4 +135,25 @@ class CustomTaskBlockCacheTest {
         assertEquals(stone, cache.getBlockAt(pos));
         assertEquals(Set.of(pos), Set.copyOf(cache.positionsForType(typeId)));
     }
+
+    @Test
+    void failedMapLoadPreservesActiveSnapshotWhileSuccessfulLoadAndOtherDimensionsAreIsolated() {
+        var policy = new CustomTaskBlockScanner.MapLoadSnapshotPolicy<String>();
+        BlockPos p1 = new BlockPos(1, 2, 3);
+        Map<BlockPos, Set<Integer>> owSnap = Map.of(p1, Set.of(10));
+        policy.putSnapshot("minecraft:overworld", owSnap);
+
+        // 1) Failed load in Overworld (missing map file, area unchanged) keeps snapshot & does NOT broadcast empty
+        assertFalse(policy.onLoadFinished("minecraft:overworld", false, true));
+        assertEquals(owSnap, policy.snapshot("minecraft:overworld"));
+
+        // 2) Load attempt (failed or succeeded) in another dimension leaves Overworld snapshot untouched
+        assertFalse(policy.onLoadFinished("minecraft:the_nether", false, true));
+        assertFalse(policy.onLoadFinished("minecraft:the_nether", true, false));
+        assertEquals(owSnap, policy.snapshot("minecraft:overworld"));
+
+        // 3) Successful map switch in Overworld revokes old snapshot and signals empty broadcast
+        assertTrue(policy.onLoadFinished("minecraft:overworld", true, false));
+        assertTrue(policy.snapshot("minecraft:overworld").isEmpty());
+    }
 }

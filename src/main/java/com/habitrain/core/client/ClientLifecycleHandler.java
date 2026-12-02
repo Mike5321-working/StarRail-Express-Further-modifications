@@ -58,6 +58,7 @@ public class ClientLifecycleHandler {
             pendingDisconnectCleanup.set(null);
             Runnable initialize = () -> {
                 if (!ClientConnectionSession.isCurrent(handler)) return;
+                com.habitrain.core.client.config.ClientPreviewUploadCoordinator.getInstance().onConnectionChanged();
                 ConfigManager.getInstance().markClientConnected();
                 resetState(true, false, false, true);
             };
@@ -91,6 +92,8 @@ public class ClientLifecycleHandler {
             shaderMonitor.stop();
             Runnable cleanup = () -> {
                 if (!ClientConnectionSession.isDisconnected()) return;
+                com.habitrain.core.client.config.ClientPreviewUploadCoordinator.getInstance().onConnectionChanged();
+                com.habitrain.core.game.sre.modifier.virtue.TemperancePurchaseState.clearClientState();
                 ConfigManager.getInstance().clearClientSession();
                 boolean integratedHost = Minecraft.getInstance().getSingleplayerServer() != null;
                 resetState(ClientSessionResetPolicy.clearEspCachesOnDisconnect(integratedHost),
@@ -111,13 +114,14 @@ public class ClientLifecycleHandler {
         // 客户端 tick：场景视距提示（独立于光影监测）
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             drainDisconnectCleanup();
+            com.habitrain.core.client.config.ClientPreviewUploadCoordinator.getInstance().tickTimeout();
             MapVotePreviewCache.tick();
             com.habitrain.core.client.gui.scene.SceneOriginPlacementController.getInstance().tick(client);
             com.habitrain.core.scene.client.SceneViewDistanceWarningController.getInstance().tick(client);
         });
 
         // All connected saves use the server-authoritative submission service.
-        ConfigManager.setClientSaveHandler(com.habitrain.core.client.config.ClientConfigSubmission::submit);
+        ConfigManager.setClientSaveHandler(com.habitrain.core.client.config.ClientConfigSubmission.handler());
         // 监听 SRE 游戏结束事件 → 交还结束转场（滑出）+ 立即隐藏 HUD + 刷新游戏运行缓存
         // 必须先 markGameFinished() 再 resetState()：resetState() 只清开局转场覆盖层，
         // 结束转场的覆盖层必须保留到滑出完成（fade-block 持续屏蔽 SRE 黑场淡出）。

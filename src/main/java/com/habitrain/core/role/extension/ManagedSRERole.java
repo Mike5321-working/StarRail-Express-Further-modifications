@@ -315,15 +315,7 @@ public class ManagedSRERole extends NormalRole {
             if (entry == null) {
                 continue;
             }
-            if (entry.getClass() == ShopEntry.class) {
-                ItemStack stack = entry.stack();
-                out.add(new ShopEntry(
-                        stack == null || stack.isEmpty() ? ItemStack.EMPTY : stack.copy(),
-                        entry.price(),
-                        entry.type()));
-            } else {
-                out.add(entry);
-            }
+            out.add(RoleEconomyProfile.copyShopEntry(entry));
         }
         return List.copyOf(out);
     }

@@ -15,7 +15,8 @@ public final class SceneStagingSession {
         PERMISSION_LOST,
         TOOL_SESSION_CHANGED,
         MAP_CHANGED,
-        DIMENSION_CHANGED
+        DIMENSION_CHANGED,
+        CONFIG_CHANGED
     }
 
     private final String stagingId;
@@ -28,6 +29,7 @@ public final class SceneStagingSession {
     private final long expiresAt;
     private boolean reportAccepted;
     private String clientEnvironment = "";
+    private volatile String expectedConfigRevision = "";
     private final AtomicBoolean promoting = new AtomicBoolean(false);
 
     public SceneStagingSession(String stagingId, UUID requesterId, String mapKey,
@@ -59,6 +61,10 @@ public final class SceneStagingSession {
     public boolean tryBeginPromote() { return promoting.compareAndSet(false, true); }
     public void resetPromote() { promoting.set(false); }
     public boolean isPromoting() { return promoting.get(); }
+    public String expectedConfigRevision() { return expectedConfigRevision; }
+    public void setExpectedConfigRevision(String revision) {
+        this.expectedConfigRevision = revision == null ? "" : revision;
+    }
     private volatile boolean committed;
     boolean isCommitted() { return committed; }
     void markCommitted() { committed = true; }
@@ -67,6 +73,15 @@ public final class SceneStagingSession {
                                       String suppliedMapKey, String suppliedHash,
                                       String currentToolSessionId, String currentEditorMapKey,
                                       String currentDimensionId, long now) {
+        return validate(actorId, hasOp2, false, suppliedStagingId, suppliedMapKey, suppliedHash,
+                currentToolSessionId, currentEditorMapKey, currentDimensionId, null, now);
+    }
+
+    public ValidationFailure validate(UUID actorId, boolean hasOp2, boolean menuGateBlocked,
+                                      String suppliedStagingId,
+                                      String suppliedMapKey, String suppliedHash,
+                                      String currentToolSessionId, String currentEditorMapKey,
+                                      String currentDimensionId, String currentConfigRevision, long now) {
         if (now >= expiresAt) return ValidationFailure.EXPIRED;
         if (!requesterId.equals(actorId)
                 || !stagingId.equals(suppliedStagingId)
@@ -74,10 +89,14 @@ public final class SceneStagingSession {
                 || !descriptor.sha256().equalsIgnoreCase(suppliedHash == null ? "" : suppliedHash)) {
             return ValidationFailure.IDENTITY_MISMATCH;
         }
-        if (!hasOp2) return ValidationFailure.PERMISSION_LOST;
+        if (!hasOp2 || menuGateBlocked) return ValidationFailure.PERMISSION_LOST;
         if (!toolSessionId.equals(currentToolSessionId)) return ValidationFailure.TOOL_SESSION_CHANGED;
         if (!mapKey.equals(currentEditorMapKey)) return ValidationFailure.MAP_CHANGED;
         if (!dimensionId.equals(currentDimensionId)) return ValidationFailure.DIMENSION_CHANGED;
+        if (currentConfigRevision != null && !expectedConfigRevision.isEmpty()
+                && !expectedConfigRevision.equals(currentConfigRevision)) {
+            return ValidationFailure.CONFIG_CHANGED;
+        }
         return ValidationFailure.NONE;
     }
 

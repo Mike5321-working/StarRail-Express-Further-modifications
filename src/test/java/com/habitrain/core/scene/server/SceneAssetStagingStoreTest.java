@@ -285,5 +285,135 @@ class SceneAssetStagingStoreTest {
         assertFalse(SceneExportService.exportAll().ok());
     }
 
+    @Test void corruptPrimaryIndexFallsBackToBackupAndKeepsPreviousAssetFileReadable() throws Exception {
+        SceneAssetStore store = SceneAssetStore.getInstance();
+        store.bindWorld(tempDir.toFile());
+        Asset v1 = asset("minecraft:stone", 1L);
+        Asset v2 = asset("minecraft:glass", 2L);
+        Asset v3 = asset("minecraft:oak_planks", 3L);
+
+        assertTrue(store.saveAsset("map1", v1.bytes, v1.descriptor));
+
+        String stage2 = UUID.randomUUID().toString();
+        assertTrue(store.stageAsset(stage2, v2.bytes, v2.descriptor));
+        try (var p2 = store.preparePromotion(stage2, "map1", v2.descriptor)) {
+            assertNotNull(p2);
+            assertTrue(store.commitPromotion(p2));
+            store.finishPromotion(p2);
+        }
+
+        // #19: v1 is still referenced by index.json.bak, so finishPromotion MUST retain v1.hscene!
+        Path v1File = store.getStorageDir().toPath().resolve(v1.descriptor.sha256() + ".hscene");
+        assertTrue(java.nio.file.Files.isRegularFile(v1File),
+                "Previous .hscene referenced by index.json.bak must not be deleted");
+
+        // Corrupt primary index.json, rebind, and verify backup recovers v1 with readable bytes
+        Path primary = store.getStorageDir().toPath().resolve("index.json");
+        java.nio.file.Files.writeString(primary, "{corrupted-json");
+        store.bindWorld(tempDir.toFile());
+
+        assertEquals(v1.descriptor, store.getDescriptor("map1"));
+        java.io.File recovered = store.getAssetFile(v1.descriptor.sha256());
+        assertNotNull(recovered);
+        assertArrayEquals(v1.bytes, java.nio.file.Files.readAllBytes(recovered.toPath()));
+
+        // Promoting v2 then v3 drops v1 out of both live index and .bak, reclaiming v1 while keeping v2
+        String stage2b = UUID.randomUUID().toString();
+        assertTrue(store.stageAsset(stage2b, v2.bytes, v2.descriptor));
+        assertTrue(store.promoteStagedAsset(stage2b, "map1", v2.descriptor));
+        String stage3 = UUID.randomUUID().toString();
+        assertTrue(store.stageAsset(stage3, v3.bytes, v3.descriptor));
+        assertTrue(store.promoteStagedAsset(stage3, "map1", v3.descriptor));
+
+        assertFalse(java.nio.file.Files.exists(v1File),
+                "N-2 asset no longer referenced by primary or .bak should be reclaimed");
+        Path v2File = store.getStorageDir().toPath().resolve(v2.descriptor.sha256() + ".hscene");
+        assertTrue(java.nio.file.Files.isRegularFile(v2File),
+                "Current .bak asset v2 must be retained");
+    }
+
+    @Test void failedOrAbortedPromotionLeavesNoOrphanFilesWhilePreservingSharedHashes() throws Exception {
+        SceneAssetStore store = SceneAssetStore.getInstance();
+        store.bindWorld(tempDir.toFile());
+        Asset base = asset("minecraft:stone", 1L);
+        Asset uniqueFail = asset("minecraft:diamond_block", 2L);
+        Asset shared = asset("minecraft:emerald_block", 3L);
+
+        assertTrue(store.saveAsset("map1", base.bytes, base.descriptor));
+        assertTrue(store.saveAsset("mapShared", shared.bytes, shared.descriptor));
+
+        // 1) Unique hash aborted by revision mismatch: live .hscene must NEVER be left behind
+        String stageUnique = UUID.randomUUID().toString();
+        assertTrue(store.stageAsset(stageUnique, uniqueFail.bytes, uniqueFail.descriptor));
+        Path uniqueLive = store.getStorageDir().toPath().resolve(uniqueFail.descriptor.sha256() + ".hscene");
+        try (var prepared = store.preparePromotion(stageUnique, "map1", uniqueFail.descriptor)) {
+            assertNotNull(prepared);
+            assertFalse(java.nio.file.Files.exists(uniqueLive),
+                    "preparePromotion must not publish live .hscene before commit");
+            assertTrue(store.saveAsset("mapOther", asset("minecraft:dirt", 4L).bytes,
+                    asset("minecraft:dirt", 4L).descriptor));
+            assertFalse(store.commitPromotion(prepared));
+        }
+        assertFalse(java.nio.file.Files.exists(uniqueLive),
+                "Aborted unique promotion must leave zero orphan .hscene");
+
+        // 2) Unique hash failing index commit IOException: live .hscene must be rolled back
+        String stageCommitErr = UUID.randomUUID().toString();
+        Asset uniqueErr = asset("minecraft:gold_block", 5L);
+        assertTrue(store.stageAsset(stageCommitErr, uniqueErr.bytes, uniqueErr.descriptor));
+        Path uniqueErrLive = store.getStorageDir().toPath().resolve(uniqueErr.descriptor.sha256() + ".hscene");
+        Path backup = store.getStorageDir().toPath().resolve("index.json.bak");
+        try (var prepared = store.preparePromotion(stageCommitErr, "map1", uniqueErr.descriptor)) {
+            assertNotNull(prepared);
+            java.nio.file.Files.deleteIfExists(backup);
+            java.nio.file.Files.createDirectory(backup);
+            assertFalse(store.commitPromotion(prepared));
+        } finally {
+            java.nio.file.Files.deleteIfExists(backup);
+        }
+        assertFalse(java.nio.file.Files.exists(uniqueErrLive),
+                "Index commit IOException must roll back newly moved unique .hscene");
+
+        // 3) Shared hash failing commit MUST keep the live .hscene referenced by mapShared
+        String stageShared = UUID.randomUUID().toString();
+        assertTrue(store.stageAsset(stageShared, shared.bytes, shared.descriptor));
+        Path sharedLive = store.getStorageDir().toPath().resolve(shared.descriptor.sha256() + ".hscene");
+        try (var prepared = store.preparePromotion(stageShared, "map1", shared.descriptor)) {
+            assertNotNull(prepared);
+            java.nio.file.Files.deleteIfExists(backup);
+            java.nio.file.Files.createDirectory(backup);
+            assertFalse(store.commitPromotion(prepared));
+        } finally {
+            java.nio.file.Files.deleteIfExists(backup);
+        }
+        assertTrue(java.nio.file.Files.isRegularFile(sharedLive),
+                "Failed promotion of a hash already referenced by another map must preserve the shared .hscene");
+
+        // 4) Aborted delta publication leaves zero orphan .hpatch in deltas/
+        Asset target = asset("minecraft:iron_block", 6L);
+        byte[] patchBytes = com.habitrain.core.api.scene.asset.SceneAssetDelta.encode(
+                com.habitrain.core.api.scene.asset.SceneAssetDelta.build(
+                        SceneAssetCodec.decode(base.bytes), base.descriptor.sha256(),
+                        SceneAssetCodec.decode(target.bytes), target.descriptor.sha256()));
+        String patchSha = SceneAssetCodec.calculateSha256(patchBytes);
+        SceneDeltaStore deltas = SceneDeltaStore.getInstance();
+        String deltaStageId = UUID.randomUUID().toString();
+        assertTrue(deltas.stageDelta(deltaStageId,
+                new SceneDeltaStore.PatchBlob(base.descriptor.sha256(), target.descriptor.sha256(), patchSha, patchBytes)));
+        SceneDeltaStore.DeltaInfo deltaInfo = new SceneDeltaStore.DeltaInfo(
+                base.descriptor.sha256(), target.descriptor.sha256(), patchSha, patchBytes.length, 6L);
+        Path livePatch = store.getStorageDir().toPath().resolve("deltas").resolve(patchSha + ".hpatch");
+        try (var prepared = deltas.preparePublication(store.currentLocation(), "map1",
+                deltaInfo, deltas.stagedPatchFile(deltaStageId), target.descriptor.sha256())) {
+            assertNotNull(prepared);
+            assertFalse(java.nio.file.Files.exists(livePatch),
+                    "preparePublication must not publish live .hpatch before commit");
+            // Live asset is still base, not target -> commitPublication returns false
+            assertFalse(deltas.commitPublication(prepared));
+        }
+        assertFalse(java.nio.file.Files.exists(livePatch),
+                "Aborted delta publication must leave zero orphan .hpatch");
+    }
+
     private record Asset(byte[] bytes, SceneAssetDescriptor descriptor) {}
 }

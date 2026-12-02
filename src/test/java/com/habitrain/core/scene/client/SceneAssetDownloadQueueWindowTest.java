@@ -284,4 +284,116 @@ class SceneAssetDownloadQueueWindowTest {
         f.queue.tick();
         assertEquals(4, f.sender.sent.size(), "重置后不得再发出任何请求");
     }
+
+    @Test
+    void writePipelineBackpressureBoundsWindowAndResumesAfterDiskCommitsWithoutConsumingRetries(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+        java.util.ArrayDeque<Runnable> writeTasks = new java.util.ArrayDeque<>();
+        AssetTransferRegistry registry = new AssetTransferRegistry();
+        ScenePartialStore partialStore = new ScenePartialStore(tempDir);
+        java.util.List<String> exhausted = new java.util.ArrayList<>();
+        java.util.List<com.habitrain.core.scene.network.SceneAssetChunkRequestC2S> sent = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean completed = new java.util.concurrent.atomic.AtomicBoolean();
+
+        final SceneAssetDownloadQueue[] queueRef = new SceneAssetDownloadQueue[1];
+        SceneAssetWritePipeline pipeline = new SceneAssetWritePipeline(
+                writeTasks::addLast,
+                RandomAccessPartFile::new,
+                partialStore,
+                registry,
+                new SceneAssetWritePipeline.Events() {
+                    @Override
+                    public void onCommitted(AssetTransferRegistry.AssetEntry entry, long committedBytes) {
+                        if (queueRef[0].onBytesCommitted(entry, committedBytes)) {
+                            queueRef[0].pump();
+                        }
+                    }
+
+                    @Override
+                    public void onComplete(AssetTransferRegistry.AssetEntry entry, java.nio.file.Path dataFile) {
+                        completed.set(true);
+                    }
+
+                    @Override
+                    public void onChunkRejected(AssetTransferRegistry.AssetEntry entry, String reason) {
+                        fail("Unexpected chunk rejection: " + reason);
+                    }
+                },
+                () -> 1_000L,
+                2 // Small write queue cap (2) under window=4 to force backpressure!
+        );
+
+        SceneAssetDownloadQueue queue = new SceneAssetDownloadQueue(
+                () -> 1_000_000L,
+                new SceneAssetDownloadQueue.Sender() {
+                    @Override public boolean canSend() { return true; }
+                    @Override public void send(com.habitrain.core.scene.network.SceneAssetChunkRequestC2S r) { sent.add(r); }
+                },
+                (e, reason) -> exhausted.add(reason),
+                () -> 5_000,
+                () -> 1, // Very tight retry allowance: backpressure MUST NOT burn it!
+                () -> 4,
+                50,
+                500
+        );
+        queueRef[0] = queue;
+        queue.setWriteCapacity(pipeline::remainingWriteCapacity);
+
+        int chunks = 6;
+        byte[] payload = new byte[(int) (chunks * CHUNK)];
+        for (int i = 0; i < payload.length; i++) payload[i] = (byte) (i * 31);
+        AssetTransferRegistry.AssetEntry entry = registry.acquire(HASH_A, payload.length, false, null).entry();
+        registry.transition(entry, AssetTransferRegistry.State.DOWNLOADING);
+
+        pipeline.begin(entry, partialStore.dataFile(HASH_A), 0L, "fp", null, () -> {}, reason -> fail(reason));
+        while (!writeTasks.isEmpty()) writeTasks.pollFirst().run(); // openSlot
+
+        queue.enqueue(entry, SceneAssetDownloadQueue.Priority.PRIMARY_RUNTIME);
+        // Bounded by write capacity (2), even though network window is 4
+        assertEquals(2, sent.size());
+        assertEquals(2, queue.inFlightCount());
+
+        // Deliver first 2 chunks while write thread is stalled (writeTasks NOT drained yet)
+        for (int i = 0; i < 2; i++) {
+            var req = sent.get(i);
+            byte[] slice = java.util.Arrays.copyOfRange(payload, (int) req.chunkOffset(), (int) (req.chunkOffset() + req.chunkSize()));
+            long crc = com.habitrain.core.api.scene.asset.SceneAssetCodec.calculateCrc32(slice, 0, slice.length);
+            assertEquals(SceneAssetWritePipeline.Offer.ACCEPTED, pipeline.offer(entry, req.chunkOffset(), slice, crc));
+            queue.onBytesReceived(entry, req.chunkOffset(), slice.length);
+        }
+        assertEquals(0, pipeline.remainingWriteCapacity(entry));
+        assertEquals(2, sent.size(), "Refill must pause while write queue is saturated");
+
+        // An extra chunk arriving under saturation returns BACKPRESSURE (not CONFLICT) and consumes 0 retries
+        byte[] extraSlice = java.util.Arrays.copyOfRange(payload, (int) (2 * CHUNK), (int) (3 * CHUNK));
+        long extraCrc = com.habitrain.core.api.scene.asset.SceneAssetCodec.calculateCrc32(extraSlice, 0, extraSlice.length);
+        assertEquals(SceneAssetWritePipeline.Offer.BACKPRESSURE,
+                pipeline.offer(entry, 2 * CHUNK, extraSlice, extraCrc));
+        queue.onWriteBackpressure(entry, 2 * CHUNK);
+        assertTrue(exhausted.isEmpty());
+
+        // Drain stalled writes -> commits free write capacity and automatically resume remaining chunks!
+        int deliveredIdx = 2;
+        int guard = 0;
+        while (!completed.get() && guard++ < 50) {
+            while (!writeTasks.isEmpty()) {
+                writeTasks.pollFirst().run();
+            }
+            while (deliveredIdx < sent.size()) {
+                var req = sent.get(deliveredIdx++);
+                byte[] slice = java.util.Arrays.copyOfRange(payload, (int) req.chunkOffset(), (int) (req.chunkOffset() + req.chunkSize()));
+                long crc = com.habitrain.core.api.scene.asset.SceneAssetCodec.calculateCrc32(slice, 0, slice.length);
+                SceneAssetWritePipeline.Offer offer = pipeline.offer(entry, req.chunkOffset(), slice, crc);
+                if (offer == SceneAssetWritePipeline.Offer.ACCEPTED || offer == SceneAssetWritePipeline.Offer.DUPLICATE) {
+                    queue.onBytesReceived(entry, req.chunkOffset(), slice.length);
+                } else if (offer == SceneAssetWritePipeline.Offer.BACKPRESSURE) {
+                    queue.onWriteBackpressure(entry, req.chunkOffset());
+                } else {
+                    fail("Unexpected offer: " + offer);
+                }
+            }
+        }
+        assertTrue(completed.get(), "Download must complete cleanly after disk stall resolves");
+        assertTrue(exhausted.isEmpty(), "Backpressure must not exhaust retries");
+    }
 }

@@ -131,7 +131,7 @@ public final class DroneOperatorClient {
     private static final Map<UUID, ReconDroneEntity> DRONES_BY_OWNER = new HashMap<>();
     private static final Map<Integer, ReconDroneEntity> TRACKED_DRONES = new HashMap<>();
 
-    private static @Nullable ClientLevel lastWorld;
+    private static final DroneClientWorldTracker WORLD_TRACKER = new DroneClientWorldTracker();
     private static int clientTicks;
     private static float fpvYaw;
     private static float fpvPitch;
@@ -169,11 +169,11 @@ public final class DroneOperatorClient {
         ));
 
         ClientPlayNetworking.registerGlobalReceiver(DroneStatePayload.TYPE, (payload, ctx) ->
-                ctx.client().execute(() -> onReceiveState(payload)));
+                com.habitrain.core.client.ClientConnectionSession.executeIfConnected(ctx, () -> onReceiveState(payload)));
         ClientPlayNetworking.registerGlobalReceiver(DroneScanHighlightPayload.TYPE, (payload, ctx) ->
-                ctx.client().execute(() -> onReceiveScanHighlight(payload)));
+                com.habitrain.core.client.ClientConnectionSession.executeIfConnected(ctx, () -> onReceiveScanHighlight(payload)));
         ClientPlayNetworking.registerGlobalReceiver(DroneFxPayload.TYPE, (payload, ctx) ->
-                ctx.client().execute(() -> onReceiveFx(payload)));
+                com.habitrain.core.client.ClientConnectionSession.executeIfConnected(ctx, () -> onReceiveFx(payload)));
 
         ClientEntityEvents.ENTITY_LOAD.register((entity, clientLevel) -> {
             if (entity instanceof ReconDroneEntity drone) {
@@ -186,19 +186,29 @@ public final class DroneOperatorClient {
             }
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
-            if (client.isSameThread()) reset(true);
-            else client.execute(() -> reset(true));
+            Runnable cleanup = () -> {
+                if (client.getConnection() == null || client.getConnection() == handler) {
+                    reset(true);
+                }
+            };
+            if (client.isSameThread()) cleanup.run();
+            else client.execute(cleanup);
         });
         ClientTickEvents.END_CLIENT_TICK.register(DroneOperatorClient::tickClient);
         HudRenderCallback.EVENT.register((g, delta) ->
                 DroneFpvHudRenderer.render(g, delta.getGameTimeDeltaPartialTick(false)));
     }
 
-    private static void reset() {
-        reset(false);
+    private static void resetForWorldChange() {
+        resetStateOnly(false);
     }
 
     private static void reset(boolean clearTracked) {
+        resetStateOnly(clearTracked);
+        WORLD_TRACKER.clear();
+    }
+
+    private static void resetStateOnly(boolean clearTracked) {
         state = DroneStatePayload.EMPTY;
         LATCH.reset();
         PRESSED_SCANCODES.clear();
@@ -213,11 +223,13 @@ public final class DroneOperatorClient {
         wasUnboxing = false;
         smoothRollDeg = 0.0F;
         smoothFovBoost = 1.0F;
-        lastWorld = null;
     }
 
     private static void onReceiveState(DroneStatePayload next) {
         Minecraft mc = Minecraft.getInstance();
+        if (!WORLD_TRACKER.syncWorld(mc.level, DroneOperatorClient::resetForWorldChange)) {
+            return;
+        }
         boolean prevFpv = wasFpvActive;
         boolean nextFpv = next.fpvActive();
 
@@ -264,6 +276,10 @@ public final class DroneOperatorClient {
     }
 
     private static void onReceiveScanHighlight(DroneScanHighlightPayload payload) {
+        Minecraft mc = Minecraft.getInstance();
+        if (!WORLD_TRACKER.syncWorld(mc.level, DroneOperatorClient::resetForWorldChange)) {
+            return;
+        }
         if (!payload.pulseWave() && payload.targets().isEmpty()) {
             HIGHLIGHTS.clear();
             return;
@@ -279,7 +295,7 @@ public final class DroneOperatorClient {
     private static void onReceiveFx(DroneFxPayload payload) {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
-        if (level == null) return;
+        if (!WORLD_TRACKER.syncWorld(level, DroneOperatorClient::resetForWorldChange)) return;
 
         Vec3 from = new Vec3(payload.x(), payload.y(), payload.z());
         Vec3 to = new Vec3(payload.tx(), payload.ty(), payload.tz());
@@ -360,13 +376,10 @@ public final class DroneOperatorClient {
 
     private static void tickClient(Minecraft mc) {
         if (mc.level == null || mc.player == null) {
-            if (lastWorld != null) reset();
+            WORLD_TRACKER.syncWorld(null, DroneOperatorClient::resetForWorldChange);
             return;
         }
-        if (lastWorld != mc.level) {
-            reset();
-            lastWorld = mc.level;
-        }
+        WORLD_TRACKER.syncWorld(mc.level, DroneOperatorClient::resetForWorldChange);
         clientTicks++;
 
         // Tick highlights, holo pulse waves, world bursts, and recoil counters

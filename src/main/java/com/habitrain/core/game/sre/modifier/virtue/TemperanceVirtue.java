@@ -2,6 +2,7 @@ package com.habitrain.core.game.sre.modifier.virtue;
 
 import com.habitrain.core.HabiTrainCore;
 import com.habitrain.core.game.sre.modifier.HabiModifiers;
+import com.habitrain.core.network.TemperanceStateSyncPayload;
 import io.wifi.starrailexpress.cca.DynamicShopComponent;
 import io.wifi.starrailexpress.event.OnGameEnd;
 import io.wifi.starrailexpress.event.OnGameStarted;
@@ -9,16 +10,21 @@ import io.wifi.starrailexpress.util.ShopEntry;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import org.agmas.harpymodloader.component.WorldModifierComponent;
 import org.agmas.harpymodloader.events.ModifierRemoved;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.Map;
 
 /**
- * 节制：同 item 重复购买价 = max(原价×50%, 上次×90%)。
+ * 节制：同商店条目重复购买价 = max(原价×50%, 上次×90%)。
  * 叠价顺序：基础 → 节制 → DynamicShop。
- * 通过 {@link com.habitrain.core.game.sre.mixin.TemperanceShopMixin} 改写 tryBuy 扣费。
+ * 通过 {@link com.habitrain.core.game.sre.mixin.TemperanceShopMixin} 改写 tryBuy 扣费，
+ * 并通过 {@link TemperanceStateSyncPayload} 向客户端同步条目级上次基础价。
  */
 public final class TemperanceVirtue {
     public static final double FLOOR_OF_BASE = 0.5;
@@ -35,10 +41,23 @@ public final class TemperanceVirtue {
         ModifierRemoved.EVENT.register((player, mod) -> {
             if (mod == HabiModifiers.TEMPERANCE && player != null) {
                 TemperancePurchaseState.clearPlayer(player.getUUID());
+                if (player instanceof ServerPlayer sp) {
+                    syncTo(sp);
+                }
             }
         });
-        OnGameStarted.EVENT.register(level -> clearAll());
-        OnGameEnd.EVENT.register((level, game) -> clearAll());
+        OnGameStarted.EVENT.register(level -> {
+            clearAll();
+            if (level != null) {
+                syncClearToServer(level.getServer());
+            }
+        });
+        OnGameEnd.EVENT.register((level, game) -> {
+            clearAll();
+            if (level != null) {
+                syncClearToServer(level.getServer());
+            }
+        });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> clearAll());
 
         HabiTrainCore.LOGGER.info("[TemperanceVirtue] ModifierRemoved + round lifecycle clear + shop mixin quote ready");
@@ -64,42 +83,43 @@ public final class TemperanceVirtue {
     public static String entryKeyOf(ShopEntry entry) {
         ResourceLocation id = itemIdOf(entry);
         if (entry == null || id == null) return null;
-        return id + "|" + entry.price() + "|" + entry.type()
-                + "|" + entry.currency() + "|" + entry.weight();
+        return entryKeyOf(id, entry.price(), entry.type(), entry.currency(), entry.weight());
+    }
+
+    public static String entryKeyOf(ResourceLocation id, int price, Object type, Object currency, double weight) {
+        if (id == null) return null;
+        return id + "|" + price + "|" + type + "|" + currency + "|" + weight;
+    }
+
+    /**
+     * Pure decay rule: first buy uses {@code basePrice}; subsequent buys use
+     * {@code max(floor(basePrice * 0.5), floor(lastTemperedBase * 0.9))}.
+     */
+    public static int computeTemperedBase(int basePrice, @Nullable Integer lastTemperedBase) {
+        if (basePrice < 0) return basePrice;
+        if (lastTemperedBase == null) return basePrice;
+        int floor = (int) Math.floor(basePrice * FLOOR_OF_BASE);
+        int decayed = (int) Math.floor(lastTemperedBase * DECAY_OF_LAST);
+        return Math.max(floor, decayed);
     }
 
     /**
      * Quote after temperance decay, before DynamicShop.
-     * first buy: base; later: max(base*0.5, last*0.9).
+     * Uses authoritative server state on server side and synced entry-level state on client side.
      */
     public static int temperanceQuote(Player player, String entryKey, int basePrice) {
         if (basePrice < 0) return basePrice;
         if (player == null || entryKey == null || !hasTemperance(player)) return basePrice;
-        int floor = (int) Math.floor(basePrice * FLOOR_OF_BASE);
-        Integer last = TemperancePurchaseState.getLastPrice(player.getUUID(), entryKey);
-        if (last != null) {
-            int decayed = (int) Math.floor(last * DECAY_OF_LAST);
-            return Math.max(floor, decayed);
-        }
-        // 客户端（或重连后）本地无 TemperancePurchaseState 记录时，从已同步的 DynamicShopComponent 购买次数推导当前折后价
-        try {
-            int sep = entryKey.indexOf('|');
-            String rawId = sep > 0 ? entryKey.substring(0, sep) : entryKey;
-            ResourceLocation itemId = ResourceLocation.tryParse(rawId);
-            if (itemId != null) {
-                DynamicShopComponent dyn = DynamicShopComponent.KEY.get(player);
-                int count = dyn != null ? dyn.getPurchaseCount(itemId) : 0;
-                if (count > 0) {
-                    int price = basePrice;
-                    for (int i = 0; i < count; i++) {
-                        price = Math.max(floor, (int) Math.floor(price * DECAY_OF_LAST));
-                    }
-                    return price;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return basePrice;
+        boolean clientSide = player.level() != null && player.level().isClientSide();
+        Integer last = clientSide
+                ? TemperancePurchaseState.getClientLastPrice(entryKey)
+                : TemperancePurchaseState.getLastPrice(player.getUUID(), entryKey);
+        return computeTemperedBase(basePrice, last);
+    }
+
+    public static int temperanceQuote(Player player, ShopEntry entry) {
+        if (entry == null) return 0;
+        return temperanceQuote(player, entryKeyOf(entry), entry.price());
     }
 
     /**
@@ -107,9 +127,16 @@ public final class TemperanceVirtue {
      */
     public static int effectiveBuyPrice(Player player, ShopEntry entry) {
         if (entry == null) return 0;
-        int base = entry.price();
+        return effectiveBuyPrice(player, entry, entry.price());
+    }
+
+    /**
+     * Full stack with an optional overridden display base price (e.g. client shop price override).
+     */
+    public static int effectiveBuyPrice(Player player, ShopEntry entry, int basePrice) {
+        if (entry == null) return 0;
         ResourceLocation id = itemIdOf(entry);
-        int tempered = temperanceQuote(player, entryKeyOf(entry), base);
+        int tempered = temperanceQuote(player, entryKeyOf(entry), basePrice);
         try {
             DynamicShopComponent dyn = DynamicShopComponent.KEY.get(player);
             if (dyn != null && id != null) {
@@ -121,24 +148,52 @@ public final class TemperanceVirtue {
     }
 
     /**
-     * After a successful purchase, remember the charged price for next decay.
+     * After a successful purchase, record the pre-purchase tempered base price captured
+     * BEFORE {@code entry.onBuy(player)} ran, then sync entry-level state to the client.
      */
-    public static void onSuccessfulBuy(Player player, ShopEntry entry, int ignoredPricePaid) {
+    public static void onSuccessfulBuyWithTemperedBase(Player player, ShopEntry entry, int capturedTemperedBase) {
         if (player == null || entry == null || !hasTemperance(player)) return;
         ResourceLocation id = itemIdOf(entry);
         String entryKey = entryKeyOf(entry);
         if (id == null || entryKey == null) return;
-        int temperedBase = temperanceQuote(player, entryKey, entry.price());
-        TemperancePurchaseState.recordPurchase(player.getUUID(), entryKey, temperedBase);
+        int recorded = capturedTemperedBase >= 0
+                ? capturedTemperedBase
+                : temperanceQuote(player, entryKey, entry.price());
+        TemperancePurchaseState.recordPurchase(player.getUUID(), entryKey, recorded);
         if (player instanceof ServerPlayer sp) {
+            syncTo(sp);
             HabiTrainCore.LOGGER.debug("[Temperance] {} bought {} temperedBase={}",
-                    sp.getGameProfile().getName(), id, temperedBase);
+                    sp.getGameProfile().getName(), id, recorded);
         }
     }
 
-    /** Clear all state (game end). */
+    /**
+     * Legacy entry point kept for compatibility when no pre-captured tempered base was passed.
+     */
+    public static void onSuccessfulBuy(Player player, ShopEntry entry, int ignoredPricePaid) {
+        onSuccessfulBuyWithTemperedBase(player, entry, -1);
+    }
+
+    public static void syncTo(ServerPlayer player) {
+        if (player == null || player.hasDisconnected()) return;
+        try {
+            Map<String, Integer> snapshot = TemperancePurchaseState.snapshotPlayer(player.getUUID());
+            TemperanceStateSyncPayload.sendToPlayer(player, snapshot);
+        } catch (Throwable t) {
+            HabiTrainCore.LOGGER.debug("[Temperance] Failed to sync state to {}",
+                    player.getGameProfile().getName(), t);
+        }
+    }
+
+    private static void syncClearToServer(@Nullable MinecraftServer server) {
+        if (server == null) return;
+        for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
+            syncTo(sp);
+        }
+    }
+
+    /** Clear all server state (game start/end/server stop). */
     public static void clearAll() {
         TemperancePurchaseState.clearAll();
     }
-
 }

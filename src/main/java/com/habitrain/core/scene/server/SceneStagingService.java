@@ -2,6 +2,9 @@ package com.habitrain.core.scene.server;
 
 import com.habitrain.core.api.scene.asset.SceneAssetDescriptor;
 import com.habitrain.core.api.scene.asset.SceneAssetSizeReport;
+import com.habitrain.core.api.scene.model.SceneBackgroundKey;
+import com.habitrain.core.api.scene.model.SceneProfile;
+import com.habitrain.core.config.ConfigManager;
 import com.habitrain.core.scene.network.SceneAssetBuildProgressS2C;
 import com.habitrain.core.scene.network.SceneStagingDecisionC2S;
 import com.habitrain.core.scene.network.SceneStagingOfferS2C;
@@ -47,6 +50,41 @@ public final class SceneStagingService {
 
     public synchronized long currentGeneration() {
         return generation;
+    }
+
+    /** Returns true when a non-expired staging session is still live for the requester and hash. */
+    synchronized boolean isActiveStagingFor(UUID playerId, String stagingId, String sha256) {
+        if (!accepting || playerId == null || stagingId == null || stagingId.isBlank() || sha256 == null) {
+            return false;
+        }
+        SceneStagingSession session = sessions.get(stagingId);
+        return session != null
+                && !session.isCommitted()
+                && session.requesterId().equals(playerId)
+                && session.descriptor().sha256().equalsIgnoreCase(sha256)
+                && System.currentTimeMillis() < session.expiresAt();
+    }
+
+    /** Captures a deterministic snapshot of the target map/background config so concurrent edits invalidate pending commits. */
+    static String readTargetConfigRevision(String assetKey) {
+        var settings = ConfigManager.getInstance().getSceneMotionSettings();
+        if (settings == null) return "";
+        String baseMapKey = SceneBackgroundKey.mapKeyFromAssetKey(assetKey);
+        String bgId = SceneBackgroundKey.backgroundIdFromAssetKey(assetKey);
+        if (!SceneBackgroundKey.isDefault(bgId)) {
+            boolean exists = false;
+            for (var bg : settings.getResolvedBackgrounds(baseMapKey)) {
+                if (bgId.equals(bg.id())) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                return "MISSING:" + baseMapKey + ":" + bgId;
+            }
+        }
+        SceneProfile profile = settings.getBackgroundProfile(baseMapKey, bgId);
+        return "enabled=" + settings.enabled + "|profile=" + (profile == null ? "" : profile.toJson().toString());
     }
 
     public boolean stage(MinecraftServer server, UUID requesterId, String mapKey,
@@ -220,6 +258,8 @@ public final class SceneStagingService {
             return;
         }
 
+        final String expectedConfigRevision = readTargetConfigRevision(session.mapKey());
+        session.setExpectedConfigRevision(expectedConfigRevision);
         final long expectedGen = this.generation;
         final UUID playerId = player.getUUID();
         sendProgress(player, session.mapKey(), "SAVING", 0.98f, "正在后台原子写入并发布正式资产...");
@@ -230,7 +270,7 @@ public final class SceneStagingService {
         }
         try {
             SceneAssetStore.StorageLocation owner = sessionOwners.get(session.stagingId());
-            executor.execute(() -> publishPrepared(server, playerId, session, expectedGen, owner));
+            executor.execute(() -> publishPrepared(server, playerId, session, expectedGen, owner, expectedConfigRevision));
         } catch (RejectedExecutionException e) {
             session.resetPromote();
             sendProgress(player, session.mapKey(), "AWAITING_CONFIRMATION", 0.95f,
@@ -273,44 +313,170 @@ public final class SceneStagingService {
     }
 
     private void publishPrepared(MinecraftServer server, UUID playerId, SceneStagingSession session,
-                                 long expectedGen, SceneAssetStore.StorageLocation owner) {
+                                 long expectedGen, SceneAssetStore.StorageLocation owner,
+                                 String expectedConfigRevision) {
         SceneAssetStore assets = SceneAssetStore.getInstance();
         SceneDeltaStore deltas = SceneDeltaStore.getInstance();
         synchronized (this) {
             if (!canCommit(session, expectedGen, owner)) { session.resetPromote(); return; }
         }
-        // No lifecycle monitor is held while reading/hashing/copying/fsyncing either asset or delta.
-        try (SceneAssetStore.PreparedPromotion asset = assets.preparePromotion(
-                owner, session.stagingId(), session.mapKey(), session.descriptor())) {
-            SceneDeltaStore.PreparedPublication delta = asset == null ? null : deltas.preparePublication(owner,
+        // Heavy disk I/O (reading, hashing, copying, fsyncing) runs on the background worker;
+        // final authorization, target-config revision check, and index commit happen atomically on the server thread.
+        SceneAssetStore.PreparedPromotion asset = null;
+        SceneDeltaStore.PreparedPublication delta = null;
+        boolean handedOff = false;
+        try {
+            asset = assets.preparePromotion(owner, session.stagingId(), session.mapKey(), session.descriptor());
+            delta = asset == null ? null : deltas.preparePublication(owner,
                     session.mapKey(), session.delta(), deltas.stagedPatchFile(owner, session.stagingId()),
                     session.descriptor().sha256());
             if (asset != null && delta == null && session.delta() != null) {
                 // A damaged optional patch must not prevent full-asset publication.
                 delta = deltas.preparePublication(owner, session.mapKey(), null, null, session.descriptor().sha256());
             }
-            boolean promoted;
-            try (SceneDeltaStore.PreparedPublication preparedDelta = delta) {
-                synchronized (this) {
-                    if (!canCommit(session, expectedGen, owner)) { session.resetPromote(); return; }
-                    promoted = asset != null && asset.owner == owner && assets.commitPromotion(asset);
-                    if (promoted) session.markCommitted();
-                    if (promoted && !deltas.commitPublication(preparedDelta)) {
-                        LOGGER.warn("增量补丁未能发布，客户端将走全量下载: mapKey={}", session.mapKey());
-                    }
-                }
-                if (promoted) {
-                    deltas.finishPublication(preparedDelta);
-                    assets.finishPromotion(asset);
-                }
-                server.execute(() -> applyPublishedDecision(server, playerId, session, promoted, expectedGen));
-            }
+            final SceneAssetStore.PreparedPromotion preparedAsset = asset;
+            final SceneDeltaStore.PreparedPublication preparedDelta = delta;
+            server.execute(() -> commitPreparedOnServerThread(
+                    server, playerId, session, expectedGen, owner,
+                    expectedConfigRevision, preparedAsset, preparedDelta));
+            handedOff = true;
         } catch (Exception failure) {
             session.resetPromote();
             LOGGER.warn("场景发布后台任务失败: mapKey=" + session.mapKey(), failure);
             try { server.execute(() -> applyPublishedDecision(server, playerId, session, false, expectedGen)); }
             catch (RejectedExecutionException stopped) { /* Lifecycle checks reject stopped results. */ }
+        } finally {
+            if (!handedOff) {
+                closeQuietly(delta);
+                closeQuietly(asset);
+            }
         }
+    }
+
+    private void commitPreparedOnServerThread(MinecraftServer server, UUID playerId, SceneStagingSession session,
+                                              long expectedGen, SceneAssetStore.StorageLocation owner,
+                                              String expectedConfigRevision,
+                                              SceneAssetStore.PreparedPromotion asset,
+                                              SceneDeltaStore.PreparedPublication preparedDelta) {
+        SceneAssetStore assets = SceneAssetStore.getInstance();
+        SceneDeltaStore deltas = SceneDeltaStore.getInstance();
+        ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+        boolean promoted = false;
+        SceneStagingSession.ValidationFailure finalFailure = SceneStagingSession.ValidationFailure.NONE;
+        boolean activeSession;
+        synchronized (this) {
+            activeSession = accepting && this.generation == expectedGen && sessions.get(session.stagingId()) == session;
+            if (!activeSession) {
+                session.resetPromote();
+            } else if (player == null || player.hasDisconnected()) {
+                finalFailure = SceneStagingSession.ValidationFailure.IDENTITY_MISMATCH;
+                session.resetPromote();
+            } else {
+                String liveConfigRevision = readTargetConfigRevision(session.mapKey());
+                finalFailure = validateForCommit(player, session, expectedConfigRevision, liveConfigRevision);
+                if (finalFailure == SceneStagingSession.ValidationFailure.NONE && canCommit(session, expectedGen, owner)) {
+                    promoted = asset != null && asset.owner == owner && assets.commitPromotion(asset);
+                    if (promoted) {
+                        session.markCommitted();
+                        if (!deltas.commitPublication(preparedDelta)) {
+                            LOGGER.warn("增量补丁未能发布，客户端将走全量下载: mapKey={}", session.mapKey());
+                        }
+                    }
+                } else {
+                    session.resetPromote();
+                }
+            }
+        }
+
+        final boolean committed = promoted;
+        schedulePostCommitCleanup(expectedGen, committed, assets, deltas, asset, preparedDelta);
+
+        if (!activeSession) {
+            return;
+        }
+        if (finalFailure != SceneStagingSession.ValidationFailure.NONE) {
+            if (player != null && !player.hasDisconnected()) {
+                rejectAndDiscard(player, session, session.stagingId(), finalFailure);
+            } else {
+                discard(session.stagingId());
+            }
+            return;
+        }
+        applyPublishedDecision(server, playerId, session, committed, expectedGen);
+    }
+
+    private void schedulePostCommitCleanup(long expectedGen, boolean committed,
+                                           SceneAssetStore assets, SceneDeltaStore deltas,
+                                           SceneAssetStore.PreparedPromotion asset,
+                                           SceneDeltaStore.PreparedPublication preparedDelta) {
+        Runnable cleanup = () -> {
+            try {
+                if (committed) {
+                    if (preparedDelta != null) deltas.finishPublication(preparedDelta);
+                    if (asset != null) assets.finishPromotion(asset);
+                }
+            } finally {
+                closeQuietly(preparedDelta);
+                closeQuietly(asset);
+            }
+        };
+        ExecutorService executor = ensurePromoteExecutor(expectedGen);
+        if (executor != null) {
+            try {
+                executor.execute(cleanup);
+                return;
+            } catch (RejectedExecutionException ignored) {
+                // Fall through to synchronous cleanup when shutting down.
+            }
+        }
+        cleanup.run();
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable == null) return;
+        try {
+            closeable.close();
+        } catch (Exception ignored) {
+        }
+    }
+
+    static SceneStagingSession.ValidationFailure evaluateFinalCommitGate(
+            SceneStagingSession session,
+            UUID actorId,
+            boolean hasOp2,
+            boolean menuGateBlocked,
+            String currentToolSessionId,
+            String currentEditorMapKey,
+            String currentDimensionId,
+            String expectedConfigRevision,
+            String currentConfigRevision,
+            long now) {
+        if (session == null) return SceneStagingSession.ValidationFailure.IDENTITY_MISMATCH;
+        if (expectedConfigRevision != null && !expectedConfigRevision.isEmpty()
+                && !expectedConfigRevision.equals(currentConfigRevision)) {
+            return SceneStagingSession.ValidationFailure.CONFIG_CHANGED;
+        }
+        return session.validate(actorId, hasOp2, menuGateBlocked,
+                session.stagingId(), session.mapKey(), session.descriptor().sha256(),
+                currentToolSessionId, currentEditorMapKey, currentDimensionId, currentConfigRevision, now);
+    }
+
+    private SceneStagingSession.ValidationFailure validateForCommit(
+            ServerPlayer player, SceneStagingSession session,
+            String expectedConfigRevision, String liveConfigRevision) {
+        SceneSelectionSessionManager selections = SceneSelectionSessionManager.getInstance();
+        boolean menuBlocked = com.habitrain.core.api.menu.MenuGateApi.isBlocked(player, player.getServer());
+        return evaluateFinalCommitGate(
+                session,
+                player.getUUID(),
+                player.hasPermissions(2),
+                menuBlocked,
+                selections.getEditorSessionId(player.getUUID()),
+                selections.getEditorMapKey(player.getUUID()),
+                player.serverLevel().dimension().location().toString(),
+                expectedConfigRevision,
+                liveConfigRevision,
+                System.currentTimeMillis());
     }
 
     /** All publication decisions share this short critical section with shutdown/discard. */

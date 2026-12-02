@@ -337,6 +337,7 @@ public final class MapFileMonitor {
         if (normalized.length() <= 5 || !normalized.toLowerCase(Locale.ROOT).endsWith(".json")) {
             return null;
         }
-        return normalized.substring(0, normalized.length() - 5);
+        String candidate = normalized.substring(0, normalized.length() - 5);
+        return com.habitrain.core.config.ConfigValidation.isValidRelativeMapId(candidate) ? candidate : null;
     }
 }

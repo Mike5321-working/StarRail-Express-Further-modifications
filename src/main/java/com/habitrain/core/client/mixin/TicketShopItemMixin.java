@@ -65,7 +65,13 @@ public abstract class TicketShopItemMixin extends Button implements AppleShopPri
         var entries = widget.screen.getShopEntries();
         var entry = widget.index >= 0 && widget.index < entries.size() ? entries.get(widget.index) : widget.entry;
         habitrain$applePrice = AppleShopPriceDisplay.quote(widget, entry, base);
-        return habitrain$applePrice == null ? dynamic.effectivePrice(item, base) : habitrain$applePrice.price();
+        if (habitrain$applePrice != null) {
+            return habitrain$applePrice.price();
+        }
+        var player = net.minecraft.client.Minecraft.getInstance().player;
+        return player == null
+                ? dynamic.effectivePrice(item, base)
+                : com.habitrain.core.game.sre.modifier.virtue.TemperanceVirtue.effectiveBuyPrice(player, entry, base);
     }
 
     @Redirect(method = "renderWidget", at = @At(value = "INVOKE",

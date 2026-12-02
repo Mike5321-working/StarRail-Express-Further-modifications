@@ -2,8 +2,12 @@ package com.habitrain.core.client.gui.menu.page;
 
 import com.habitrain.core.api.scene.SceneMotionSettings;
 import com.habitrain.core.api.scene.model.SceneBackgroundConfig;
+import com.habitrain.core.api.scene.model.SceneLoopDistanceMode;
+import com.habitrain.core.api.scene.model.SceneLoopSettings;
+import com.habitrain.core.api.scene.model.SceneMotionMode;
 import com.habitrain.core.api.scene.model.SceneProfile;
 import com.habitrain.core.api.scene.model.SceneProfileDraft;
+import com.habitrain.core.api.scene.model.SceneProfileValidator;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -85,5 +89,42 @@ final class SceneMotionEditorState {
 
     Map<String, LinkedHashMap<String, String>> backgroundNames() {
         return backgroundNames;
+    }
+
+    /** Custom loop distance input is required only when linear loop is enabled in CUSTOM distance mode. */
+    static boolean requiresCustomLoopDistance(SceneMotionMode motionMode,
+                                              boolean loopEnabled,
+                                              SceneLoopDistanceMode distanceMode) {
+        return motionMode == SceneMotionMode.LINEAR
+                && loopEnabled
+                && distanceMode == SceneLoopDistanceMode.CUSTOM;
+    }
+
+    static boolean isLinearLoopSaveAllowed(boolean loopEnabled,
+                                           SceneLoopDistanceMode distanceMode,
+                                           String rawDistanceInput) {
+        if (!requiresCustomLoopDistance(SceneMotionMode.LINEAR, loopEnabled, distanceMode)) {
+            return true;
+        }
+        return SceneProfileValidator.validateLoopDistance(rawDistanceInput).isValid();
+    }
+
+    /**
+     * Resolves loop settings for draft/save persistence: always records {@code loopEnabled} and
+     * {@code distanceMode} independently, and preserves the last valid custom distance when the
+     * disabled/blank custom input field is invalid.
+     */
+    static SceneLoopSettings resolveLoopSettings(boolean loopEnabled,
+                                                 SceneLoopDistanceMode distanceMode,
+                                                 String rawDistanceInput,
+                                                 SceneLoopSettings previousLoop) {
+        SceneProfileValidator.LoopDistanceValidation validation =
+                SceneProfileValidator.validateLoopDistance(rawDistanceInput);
+        double preservedDistance = previousLoop != null
+                ? previousLoop.getDistanceBlocks()
+                : SceneLoopSettings.DEFAULT_DISTANCE;
+        int copies = previousLoop != null ? previousLoop.getCopies() : SceneLoopSettings.DEFAULT_COPIES;
+        double effectiveDistance = validation.isValid() ? validation.value() : preservedDistance;
+        return new SceneLoopSettings(loopEnabled, distanceMode, effectiveDistance, copies);
     }
 }

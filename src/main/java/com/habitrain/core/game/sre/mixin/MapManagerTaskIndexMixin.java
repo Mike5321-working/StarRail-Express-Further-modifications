@@ -10,8 +10,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = MapManager.class, remap = false)
 public class MapManagerTaskIndexMixin {
-    @Inject(method = "loadMap", at = @At("HEAD"), remap = false)
-    private static void habitrain$invalidateTaskIndex(ServerLevel level, String mapName, CallbackInfoReturnable<Boolean> callback) {
-        CustomTaskBlockScanner.beginMapLoad(level);
+    @Inject(method = "loadMap", at = @At("RETURN"), remap = false)
+    private static void habitrain$afterLoadMap(ServerLevel level, String mapName, CallbackInfoReturnable<Boolean> callback) {
+        CustomTaskBlockScanner.onMapLoadFinished(level, Boolean.TRUE.equals(callback.getReturnValue()));
     }
 }

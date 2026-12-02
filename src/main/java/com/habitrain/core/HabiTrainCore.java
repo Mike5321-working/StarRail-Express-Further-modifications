@@ -224,11 +224,12 @@ public class HabiTrainCore implements ModInitializer {
         CommandRegistrar.init();
         // 5. 生命周期事件注册（SERVER_STARTED/STOPPING/JOIN/DISCONNECT）
         LifecycleEventsRegistrar.init();
+        // 先于公开 MatchEvents.STARTED 初始化本轮结算与 MVP 状态，确保公开开局监听写入的自定义胜利不会被清空。
+        MvpScoreTracker.init();
         com.habitrain.core.game.sre.match.MatchEventBridge.register();
         // 5b. 环境控制器（对局开始/结束应用 lobby/match/post-match 天气与时间）
         EnvironmentController.registerEvents();
         com.habitrain.core.game.sre.mode.RepairModeManager.registerEvents();
-        MvpScoreTracker.init();
         com.habitrain.core.game.sre.replay.ReplayBoardService.register();
         com.habitrain.core.game.sre.replay.ReplayArchiveService.register();
         com.habitrain.core.game.sre.task.CustomTaskBlockScanner.register();

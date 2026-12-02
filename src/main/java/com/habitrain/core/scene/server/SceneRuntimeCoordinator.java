@@ -141,6 +141,10 @@ public final class SceneRuntimeCoordinator implements SceneRuntimeBridge {
         SceneRuntimeState state = new SceneRuntimeState(true, startTime, rev, mapKey, assetHash, profile.copy());
 
         String dimKey = level.dimension().location().toString();
+        if (!SceneMotionSettings.LOBBY_MAP_KEY.equals(mapKey)) {
+            // Normal API/command scene takes precedence over lobby; do not leave stale applied-lobby cache.
+            lobbyConfigurations.remove(dimKey);
+        }
         levelRuntimeStates.put(dimKey, state);
         levelEffectiveMapKeys.put(dimKey, effectiveMapKey);
         List<SceneRuntimeState> additionalStates = createAdditionalStates(
@@ -319,6 +323,10 @@ public final class SceneRuntimeCoordinator implements SceneRuntimeBridge {
         SceneRuntimeState state = new SceneRuntimeState(true, startTime, rev, mapKey, assetHash, profile.copy());
 
         String dimKey = level.dimension().location().toString();
+        if (!SceneMotionSettings.LOBBY_MAP_KEY.equals(mapKey)) {
+            // Normal API/command scene takes precedence over lobby; do not leave stale applied-lobby cache.
+            lobbyConfigurations.remove(dimKey);
+        }
         levelRuntimeStates.put(dimKey, state);
         levelEffectiveMapKeys.put(dimKey, effectiveMapKey);
         List<SceneRuntimeState> additionalStates = createAdditionalStates(settings, effectiveMapKey, startTime, level);
@@ -343,11 +351,17 @@ public final class SceneRuntimeCoordinator implements SceneRuntimeBridge {
 
     /**
      * 手动停用场景。
+     * 停用普通场景时清除大厅缓存，使配置启用的大厅背景在后续轮询中恢复；
+     * 手动停用大厅本身时保留当前大厅配置快照，直到配置变更或对局周期重置。
      */
     public boolean deactivate(ServerLevel level) {
         if (level == null) return false;
+        SceneRuntimeState previous = getRuntimeState(level);
         ScenePreloadCoordinator.getInstance().reset(level);
         stopRuntime(level);
+        if (previous.isActive() && !SceneMotionSettings.LOBBY_MAP_KEY.equals(previous.getMapKey())) {
+            lobbyConfigurations.remove(level.dimension().location().toString());
+        }
         return true;
     }
 
@@ -399,21 +413,59 @@ public final class SceneRuntimeCoordinator implements SceneRuntimeBridge {
             return;
         }
         if (level.players().isEmpty() || !force && level.getGameTime() % 20 != 0) return;
+        SceneRuntimeState current = getRuntimeState(level);
         var desired = SceneLobbyPolicy.resolve(
                 ConfigManager.getInstance().getSceneMotionSettings(), dimension, false);
-        if (desired.equals(lobbyConfigurations.get(dimension))) return;
+        LobbyPollOutcome outcome = evaluateLobbyPoll(dimension, current, desired, lobbyConfigurations);
+        if (outcome == LobbyPollOutcome.ACTIVATE_LOBBY) {
+            activate(level, SceneMotionSettings.LOBBY_MAP_KEY);
+        } else if (outcome == LobbyPollOutcome.STOP_LOBBY) {
+            stopRuntime(level);
+        }
+    }
+
+    enum LobbyPollOutcome {
+        NO_OP,
+        ACTIVATE_LOBBY,
+        STOP_LOBBY
+    }
+
+    /**
+     * Pure lobby state transition shared by runtime polling and unit tests:
+     * never caches {@code desired} as applied while a non-lobby scene is active,
+     * so stopping that scene allows the next poll to restore the configured lobby.
+     */
+    static LobbyPollOutcome evaluateLobbyPoll(
+            String dimension,
+            SceneRuntimeState current,
+            List<SceneMotionSettings.ResolvedBackground> desired,
+            Map<String, List<SceneMotionSettings.ResolvedBackground>> appliedCache) {
+        boolean normalSceneActive = current != null && current.isActive()
+                && !SceneMotionSettings.LOBBY_MAP_KEY.equals(current.getMapKey());
+        if (normalSceneActive) {
+            appliedCache.remove(dimension);
+            return LobbyPollOutcome.NO_OP;
+        }
+        if (desired.equals(appliedCache.get(dimension))) {
+            return LobbyPollOutcome.NO_OP;
+        }
         // Snapshot mutable profiles so editing in an integrated server is detected too.
-        lobbyConfigurations.put(dimension, desired.stream().map(background ->
+        appliedCache.put(dimension, desired.stream().map(background ->
                 new SceneMotionSettings.ResolvedBackground(background.id(), background.name(),
                         background.profile().copy(), background.fallback())).toList());
-        SceneRuntimeState current = getRuntimeState(level);
-        if (current.isActive() && !SceneMotionSettings.LOBBY_MAP_KEY.equals(current.getMapKey())) {
-            return; // Preserve explicitly activated API/command scenes outside matches.
-        }
         if (desired.isEmpty()) {
-            if (current.isActive()) stopRuntime(level);
-        } else {
-            activate(level, SceneMotionSettings.LOBBY_MAP_KEY);
+            return (current != null && current.isActive()) ? LobbyPollOutcome.STOP_LOBBY : LobbyPollOutcome.NO_OP;
+        }
+        return LobbyPollOutcome.ACTIVATE_LOBBY;
+    }
+
+    static void onDeactivateForLobbyCache(
+            String dimension,
+            SceneRuntimeState previous,
+            Map<String, List<SceneMotionSettings.ResolvedBackground>> appliedCache) {
+        if (previous != null && previous.isActive()
+                && !SceneMotionSettings.LOBBY_MAP_KEY.equals(previous.getMapKey())) {
+            appliedCache.remove(dimension);
         }
     }
 

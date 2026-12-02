@@ -81,9 +81,12 @@ public class TaskPoolBuilder {
                 .toList();
     }
 
-    /** 历史兜底：按内置 SRE 任务 ID 清单排除空壳镜像定义（主判据是 {@link TaskDefinition#isPoolEligible()}）。 */
+    /** 历史兜底：仅按 habitrain_core 命名空间（或全限定 ID）排除内置 SRE 空壳镜像，避免误伤同名第三方任务。 */
     public static boolean isBuiltinSreTask(TaskDefinition def, Set<String> builtinSreTaskIds) {
-        return def != null && builtinSreTaskIds != null && builtinSreTaskIds.contains(def.getTaskId());
+        if (def == null || builtinSreTaskIds == null || builtinSreTaskIds.isEmpty()) return false;
+        if (builtinSreTaskIds.contains(def.getFullId())) return true;
+        return com.habitrain.core.HabiTrainCore.MOD_ID.equals(def.getModId())
+                && builtinSreTaskIds.contains(def.getTaskId());
     }
 
     public static boolean isTaskMapEnabled(String fullId, String mapName) {

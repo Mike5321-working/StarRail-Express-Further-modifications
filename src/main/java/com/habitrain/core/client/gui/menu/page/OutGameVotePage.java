@@ -639,7 +639,7 @@ public class OutGameVotePage implements ConfigPage {
                     MapPlayerCountSettings pc = settings().playerCountOrDefault();
                     pc.enabled = !pc.enabled;
                     persist();
-                    com.habitrain.core.client.config.ClientConfigSubmission.show(ConfigManager.getInstance().save());
+                    root.saveConfigNow();
                     return true;
                 }
                 default -> { return true; }
@@ -667,7 +667,7 @@ public class OutGameVotePage implements ConfigPage {
                     persist();
                     // Save immediately so LinkedHashMap order reaches disk / C2S merge
                     // (persist alone only marks dirty; leaving the tab later is easy to miss).
-                    com.habitrain.core.client.config.ClientConfigSubmission.show(ConfigManager.getInstance().save());
+                    root.saveConfigNow();
                 }
                 return true;
             }
@@ -679,7 +679,7 @@ public class OutGameVotePage implements ConfigPage {
                 if (settings().moveMode(id, +1)) {
                     rebuildIdLists();
                     persist();
-                    com.habitrain.core.client.config.ClientConfigSubmission.show(ConfigManager.getInstance().save());
+                    root.saveConfigNow();
                 }
                 return true;
             }

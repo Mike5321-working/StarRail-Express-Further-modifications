@@ -60,6 +60,45 @@ public final class ModeMapVoteOrchestrator {
     private static final ConcurrentMap<ResourceKey<Level>, Session> SESSIONS = new ConcurrentHashMap<>();
     /** 最近一次 start 失败的可读原因（审核 C7/M-13）。 */
     private static final ConcurrentMap<ResourceKey<Level>, String> LAST_FAILURE = new ConcurrentHashMap<>();
+    /** Per-mode deterministic rotation offset when eligible maps exceed OptionVoteApi.MAX_OPTIONS (64). */
+    private static final ConcurrentMap<String, Integer> OVERFLOW_ROTATION_OFFSETS = new ConcurrentHashMap<>();
+
+    static int nextOverflowRotationOffset(String modeId, int totalCandidates, int maxOptions) {
+        if (totalCandidates <= maxOptions || maxOptions <= 0) return 0;
+        String key = modeId == null ? "" : modeId;
+        int[] current = {0};
+        OVERFLOW_ROTATION_OFFSETS.compute(key, (k, prev) -> {
+            int offset = prev == null ? 0 : Math.floorMod(prev, totalCandidates);
+            current[0] = offset;
+            return Math.floorMod(offset + maxOptions, totalCandidates);
+        });
+        return current[0];
+    }
+
+    /**
+     * Predictably caps eligible map candidates to {@code maxOptions} (preserving locks and mode
+     * filters already applied upstream) using a rotating window so pools > 64 never fail
+     * {@link OptionVoteManager#start} and every map rotates into subsequent votes.
+     */
+    public static List<String> capCandidatesToVoteLimit(List<String> candidates, int maxOptions, int rotationOffset) {
+        if (candidates == null || candidates.isEmpty() || maxOptions <= 0) return List.of();
+        if (candidates.size() <= maxOptions) return List.copyOf(candidates);
+        int size = candidates.size();
+        int start = Math.floorMod(rotationOffset, size);
+        List<String> selected = new ArrayList<>(maxOptions);
+        Set<String> seen = new HashSet<>(maxOptions * 2);
+        for (int i = 0; i < size && selected.size() < maxOptions; i++) {
+            String id = candidates.get((start + i) % size);
+            if (id != null && seen.add(id)) {
+                selected.add(id);
+            }
+        }
+        return List.copyOf(selected);
+    }
+
+    static void resetOverflowRotationForTests() {
+        OVERFLOW_ROTATION_OFFSETS.clear();
+    }
 
     private ModeMapVoteOrchestrator() {}
 
@@ -316,6 +355,14 @@ public final class ModeMapVoteOrchestrator {
         if (effectiveIds.isEmpty()) {
             clearSession(level, session);
             return fail(level, "过滤后没有有效的候选地图: " + winnerId);
+        }
+        int maxOptions = com.habitrain.core.api.OptionVoteApi.MAX_OPTIONS;
+        if (effectiveIds.size() > maxOptions) {
+            int offset = nextOverflowRotationOffset(winnerId, effectiveIds.size(), maxOptions);
+            List<String> capped = capCandidatesToVoteLimit(effectiveIds, maxOptions, offset);
+            LOGGER.info("[ModeMapVote] candidate pool ({}) exceeds vote limit ({}); rotating window at offset={} mode={}",
+                    effectiveIds.size(), maxOptions, offset, winnerId);
+            effectiveIds = capped;
         }
 
         List<VoteOption> mapOptions = new ArrayList<>();

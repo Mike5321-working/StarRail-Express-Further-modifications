@@ -2,6 +2,7 @@ package com.habitrain.core.game.sre.role.sins.component;
 
 import com.habitrain.core.HabiTrainCore;
 import com.habitrain.core.game.sre.role.HabiRoles;
+import com.habitrain.core.game.sre.role.HabiRoundSession;
 import com.habitrain.core.game.sre.role.sins.SevenSins;
 import com.habitrain.core.game.sre.role.sins.win.SinVictoryHooks;
 import com.habitrain.core.game.sre.role.sins.win.SlothWinPolicy;
@@ -18,6 +19,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
@@ -26,8 +28,10 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.ladysnake.cca.api.v3.component.ComponentKey;
 import org.ladysnake.cca.api.v3.component.ComponentRegistry;
 import org.ladysnake.cca.api.v3.component.tick.ServerTickingComponent;
@@ -37,8 +41,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.HashSet;
-import java.util.WeakHashMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -54,9 +56,6 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
 
     public static final double DROWSINESS_RADIUS = 5.0D;
     public static final int REQUIRED_SLEEP_TASKS = 2;
-    // The player CCA is cleared on reconnect/role initialization. Eligibility belongs to the round.
-    private static final Map<ServerLevel, Set<UUID>> INDUCED_THIS_ROUND = new WeakHashMap<>();
-    private static final Set<UUID> SLEEPING_PLAYERS = ConcurrentHashMap.newKeySet();
 
     private final Player player;
 
@@ -65,6 +64,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
     private volatile boolean inducedSleeping;
     private boolean inducedThisRound;
     private UUID inducedBySloth;
+    private SlothReconnectStore.ReleaseReason releaseReason = SlothReconnectStore.ReleaseReason.NONE;
     private boolean slothWinTriggered;
     private double sleepX;
     private double sleepY;
@@ -72,6 +72,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
     private float sleepYaw;
     private float sleepPitch;
     private BlockPos sleepPos = BlockPos.ZERO;
+    private @Nullable String activeRoundId;
 
     public SlothComponent(Player player) {
         this.player = player;
@@ -109,6 +110,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
             return false;
         }
         forceNextSleepTask = false;
+        saveRoundStateForCurrentPlayer();
         syncOwnerOnly();
         return true;
     }
@@ -117,35 +119,48 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
         return completedSleepTasks;
     }
 
+    public SlothReconnectStore.ReleaseReason getReleaseReason() {
+        return releaseReason;
+    }
+
     public boolean isEligibleSleepTarget() {
         return SlothSleepPolicy.canInduce(completedSleepTasks, inducedSleeping, wasInducedThisRound());
     }
 
     private boolean wasInducedThisRound() {
-        return inducedThisRound || player.level() instanceof ServerLevel level
-                && INDUCED_THIS_ROUND.getOrDefault(level, Set.of()).contains(player.getUUID());
+        if (inducedThisRound) {
+            return true;
+        }
+        if (player != null && player.level() instanceof ServerLevel level) {
+            String roundId = activeRoundId != null ? activeRoundId : HabiRoundSession.currentRoundId(level);
+            return SlothReconnectStore.wasInducedThisRound(level.dimension(), roundId, player.getUUID());
+        }
+        return false;
     }
 
     public static void resetRound(ServerLevel level) {
-        Set<UUID> induced = INDUCED_THIS_ROUND.remove(level);
-        if (induced != null) {
-            SLEEPING_PLAYERS.removeAll(induced);
-        }
+        if (level == null) return;
+        SlothReconnectStore.resetRound(level.dimension());
         for (ServerPlayer participant : level.players()) {
-            SLEEPING_PLAYERS.remove(participant.getUUID());
+            SlothReconnectStore.unmarkSleeping(participant.getUUID());
             KEY.get(participant).clear();
         }
     }
 
+    public static void resetRoundDimension(@Nullable ResourceKey<Level> dimension) {
+        SlothReconnectStore.resetRound(dimension);
+    }
+
+    public static void clearPlayerSnapshots(@Nullable UUID playerId) {
+        SlothReconnectStore.clearPlayer(playerId);
+    }
+
     public static void onPlayerDisconnect(UUID playerId) {
-        if (playerId != null) {
-            SLEEPING_PLAYERS.remove(playerId);
-        }
+        SlothReconnectStore.unmarkSleeping(playerId);
     }
 
     public static void clearRuntimeState() {
-        INDUCED_THIS_ROUND.clear();
-        SLEEPING_PLAYERS.clear();
+        SlothReconnectStore.clearAll();
     }
 
     public boolean isInducedSleeping() {
@@ -182,6 +197,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
                 }
                 component.forceNextSleepTask = true;
                 component.enforceForcedSleepTask(target);
+                component.saveRoundStateForCurrentPlayer();
                 component.syncOwnerOnly();
                 target.displayClientMessage(
                         Component.translatable("message.habitrain_core.sin_sloth.task_forced"), true);
@@ -244,6 +260,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
             SlothComponent component = KEY.get(serverPlayer);
             component.forceNextSleepTask = false;
             component.completedSleepTasks++;
+            component.saveRoundStateForCurrentPlayer();
             component.syncOwnerOnly();
             if (component.completedSleepTasks == REQUIRED_SLEEP_TASKS) {
                 serverPlayer.displayClientMessage(
@@ -329,9 +346,9 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
 
     private void enterInducedSleep(ServerPlayer target, ServerPlayer sloth) {
         inducedThisRound = true;
-        INDUCED_THIS_ROUND.computeIfAbsent(target.serverLevel(), ignored -> new HashSet<>()).add(target.getUUID());
         inducedSleeping = true;
-        SLEEPING_PLAYERS.add(target.getUUID());
+        releaseReason = SlothReconnectStore.ReleaseReason.NONE;
+        SlothReconnectStore.markSleeping(target.getUUID());
         inducedBySloth = sloth.getUUID();
         target.closeContainer();
         target.stopUsingItem();
@@ -342,6 +359,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
         sleepX = target.getX();
         sleepY = target.getY();
         sleepZ = target.getZ();
+        saveRoundStateForCurrentPlayer();
         sync();
         target.displayClientMessage(
                 Component.translatable("message.habitrain_core.sin_sloth.enter_sleep"), true);
@@ -369,9 +387,11 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
 
     private void wakeFromShieldBreak(ServerPlayer target) {
         inducedSleeping = false;
-        SLEEPING_PLAYERS.remove(target.getUUID());
+        releaseReason = SlothReconnectStore.ReleaseReason.SHIELD_BROKEN;
+        SlothReconnectStore.unmarkSleeping(target.getUUID());
         inducedBySloth = null;
         target.stopSleeping();
+        saveRoundStateForCurrentPlayer();
         sync();
         target.displayClientMessage(
                 Component.translatable("message.habitrain_core.sin_sloth.wake_anger"), true);
@@ -400,7 +420,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
 
     /** Thread-safe check for audio thread (SVC MicrophonePacketEvent). */
     public static boolean isSleepingSloth(UUID playerId) {
-        return playerId != null && SLEEPING_PLAYERS.contains(playerId);
+        return SlothReconnectStore.isSleeping(playerId);
     }
 
     /** Compatibility name retained for existing lock hooks; now means any induced sleeper. */
@@ -408,7 +428,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
         if (target == null) {
             return false;
         }
-        if (SLEEPING_PLAYERS.contains(target.getUUID())) {
+        if (SlothReconnectStore.isSleeping(target.getUUID())) {
             return true;
         }
         try {
@@ -457,26 +477,127 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
         clear();
     }
 
+    /**
+     * Same-round reconnect recovery for ALL players (both Sloth and induced-sleep targets):
+     * restores sleep lock, caster, anchor pose, voice-thread index, and task counters if still
+     * active in the same round, or marks {@link ReleaseReason#ELIMINATED} if already eliminated.
+     */
+    public void restoreOnReconnect(ServerPlayer sp, @Nullable String roundId) {
+        if (sp == null || !(sp.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String effectiveRound = (roundId != null && !roundId.isBlank())
+                ? roundId
+                : HabiRoundSession.currentRoundId(level);
+        boolean alive = !sp.isSpectator() && isAliveAndSurvivalSafe(sp);
+        SlothReconnectStore.State restored = SlothReconnectStore.restoreOnReconnect(
+                level.dimension(), effectiveRound, sp.getUUID(), alive);
+        if (restored == null) {
+            clear();
+            return;
+        }
+        activeRoundId = effectiveRound;
+        forceNextSleepTask = restored.forceNextSleepTask();
+        completedSleepTasks = restored.completedSleepTasks();
+        inducedThisRound = restored.inducedThisRound();
+        inducedSleeping = restored.inducedSleeping();
+        inducedBySloth = restored.inducedBySloth();
+        releaseReason = restored.releaseReason();
+        slothWinTriggered = restored.slothWinTriggered();
+        sleepX = restored.sleepX();
+        sleepY = restored.sleepY();
+        sleepZ = restored.sleepZ();
+        sleepYaw = restored.sleepYaw();
+        sleepPitch = restored.sleepPitch();
+        sleepPos = restored.sleepPos();
+
+        if (inducedSleeping) {
+            lockInducedSleeper(sp);
+            sync();
+        } else {
+            if (sp.isSleeping() && releaseReason != SlothReconnectStore.ReleaseReason.NONE) {
+                sp.stopSleeping();
+            }
+            sync();
+        }
+    }
+
+    /** Clears only the Sloth caster's win flag when losing the Sloth role; preserves target sleep state. */
+    public static void retireSlothRole(@Nullable Player player) {
+        if (player == null) return;
+        try {
+            SlothComponent comp = KEY.get(player);
+            if (comp.slothWinTriggered) {
+                comp.slothWinTriggered = false;
+                comp.saveRoundStateForCurrentPlayer();
+                comp.syncOwnerOnly();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void saveRoundState(@Nullable ResourceKey<Level> dimension, @Nullable String roundId, @Nullable UUID playerId) {
+        SlothReconnectStore.save(dimension, roundId, playerId,
+                new SlothReconnectStore.State(
+                        forceNextSleepTask,
+                        completedSleepTasks,
+                        inducedThisRound,
+                        inducedSleeping,
+                        inducedBySloth,
+                        releaseReason,
+                        slothWinTriggered,
+                        sleepX,
+                        sleepY,
+                        sleepZ,
+                        sleepYaw,
+                        sleepPitch,
+                        sleepPos == null ? BlockPos.ZERO : sleepPos));
+    }
+
+    private void saveRoundStateForCurrentPlayer() {
+        if (player == null || !(player.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String roundId = activeRoundId != null ? activeRoundId : HabiRoundSession.currentRoundId(level);
+        if (roundId != null) {
+            activeRoundId = roundId;
+            saveRoundState(level.dimension(), roundId, player.getUUID());
+        }
+    }
+
+    private static boolean isAliveAndSurvivalSafe(ServerPlayer sp) {
+        try {
+            return GameUtils.isPlayerAliveAndSurvival(sp);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     @Override
     public void clear() {
         boolean wasSleeping = inducedSleeping;
-        SLEEPING_PLAYERS.remove(player.getUUID());
+        if (player != null) {
+            SlothReconnectStore.unmarkSleeping(player.getUUID());
+        }
         boolean dirty = wasSleeping || forceNextSleepTask || completedSleepTasks != 0
                 || inducedThisRound || inducedBySloth != null || slothWinTriggered
+                || releaseReason != SlothReconnectStore.ReleaseReason.NONE || activeRoundId != null
                 || sleepX != 0.0D || sleepY != 0.0D || sleepZ != 0.0D
                 || sleepYaw != 0.0F || sleepPitch != 0.0F || !BlockPos.ZERO.equals(sleepPos);
         if (!dirty) {
             return;
         }
         inducedSleeping = false;
-        if (wasSleeping && player.isSleeping()) {
+        if (wasSleeping && player != null && player.isSleeping()) {
             player.stopSleeping();
         }
         forceNextSleepTask = false;
         completedSleepTasks = 0;
         inducedThisRound = false;
         inducedBySloth = null;
+        releaseReason = SlothReconnectStore.ReleaseReason.NONE;
         slothWinTriggered = false;
+        activeRoundId = null;
         sleepX = sleepY = sleepZ = 0.0D;
         sleepYaw = sleepPitch = 0.0F;
         sleepPos = BlockPos.ZERO;
@@ -551,11 +672,13 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
 
     private void releaseWithoutWakeAbility(ServerPlayer self) {
         inducedSleeping = false;
-        SLEEPING_PLAYERS.remove(self.getUUID());
+        releaseReason = SlothReconnectStore.ReleaseReason.ELIMINATED;
+        SlothReconnectStore.unmarkSleeping(self.getUUID());
         inducedBySloth = null;
         if (self.isSleeping()) {
             self.stopSleeping();
         }
+        saveRoundStateForCurrentPlayer();
         sync();
     }
 
@@ -570,6 +693,7 @@ public final class SlothComponent implements RoleComponent, ServerTickingCompone
         }
 
         slothWinTriggered = true;
+        saveRoundStateForCurrentPlayer();
         syncOwnerOnly();
         self.displayClientMessage(
                 Component.translatable("message.habitrain_core.sin_sloth.win_ready"), true);

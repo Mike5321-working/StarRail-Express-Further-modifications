@@ -111,9 +111,7 @@ public final class ConfigValidation {
                 if (maps.size() > 256) throw new IllegalArgumentException("地图数量超过上限");
                 for (var e : maps.entrySet()) {
                     String k = e.getKey();
-                    if (k == null || k.isBlank() || k.length() > 128
-                            || k.contains("..") || k.contains("/") || k.contains("\\") || k.contains(":")
-                            || !e.getValue().isJsonObject()) {
+                    if (!isValidRelativeMapId(k) || !e.getValue().isJsonObject()) {
                         throw new IllegalArgumentException("无效的地图配置项: " + k);
                     }
                 }
@@ -124,6 +122,28 @@ public final class ConfigValidation {
             object(sm, "profiles"); object(sm, "backgrounds");
             com.habitrain.core.network.ConfigUpdateAccessPolicy.validateSceneMotion(sm);
         }
+    }
+
+    /**
+     * Shared validator for relative map IDs across discovery, disk load, and online patch submission.
+     * Supports multi-segment relative subdirectory paths (e.g. {@code season1/station}) while rejecting
+     * traversal, backslashes, colons, empty segments, leading/trailing slashes, and control characters.
+     */
+    public static boolean isValidRelativeMapId(String mapId) {
+        if (mapId == null || mapId.isBlank() || mapId.length() > 128) return false;
+        if (mapId.startsWith("/") || mapId.endsWith("/") || mapId.contains("\\") || mapId.contains(":")) return false;
+        for (int i = 0; i < mapId.length(); i++) {
+            char c = mapId.charAt(i);
+            if (c < 0x20 || c == 0x7F) return false;
+        }
+        String[] segments = mapId.split("/", -1);
+        if (segments.length == 0 || segments.length > 8) return false;
+        for (String seg : segments) {
+            if (seg.isEmpty() || seg.isBlank() || ".".equals(seg) || "..".equals(seg) || seg.contains("..")) {
+                return false;
+            }
+        }
+        return true;
     }
     private static void object(JsonObject parent, String key) {
         if (parent.has(key) && !parent.get(key).isJsonObject()) throw new IllegalArgumentException(key + "必须是对象");

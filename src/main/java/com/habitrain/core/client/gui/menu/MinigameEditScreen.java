@@ -29,8 +29,10 @@ public class MinigameEditScreen extends Screen {
     private final ConfigMenuScreen parent;
     private final QuestMinigame minigame;
     private final MinigameConfigEntry cfg;
+    private final ConfigUpdateContext.Session updateSession;
     private final boolean remoteEditable;
     private final String displayName;
+    private final ClientEditorSaveFlow saveFlow = new ClientEditorSaveFlow();
 
     private double scrollOffset = 0;
     private final com.habitrain.core.client.gui.menu.ui.ScrollbarDrag scrollbar = new com.habitrain.core.client.gui.menu.ui.ScrollbarDrag();
@@ -48,7 +50,8 @@ public class MinigameEditScreen extends Screen {
         this.parent = parent;
         this.minigame = minigame;
         this.cfg = cfg;
-        this.remoteEditable = MenuPermissions.canEditRemoteConfigs();
+        this.updateSession = parent != null ? parent.updateSession() : ConfigUpdateContext.current();
+        this.remoteEditable = MenuPermissions.canEditRemoteConfigs(updateSession.scope());
         this.displayName = minigame.displayName() != null ? minigame.displayName().getString() : minigame.id();
     }
 
@@ -57,6 +60,7 @@ public class MinigameEditScreen extends Screen {
         String[] draft = goldField == null ? null : new String[] {goldField.getValue(), emotionField.getValue(),
                 weightField.getValue(), mapField.getValue()};
         super.init();
+        ConfigUpdateContext.activate(updateSession);
         ConfigManager.getInstance().beginClientEditing();
         // 从当前颜色找到 index
         colorIndex = 0;
@@ -194,6 +198,7 @@ public class MinigameEditScreen extends Screen {
 
     @Override
     public void removed() {
+        saveFlow.invalidate();
         ConfigManager.getInstance().endClientEditing();
         super.removed();
     }
@@ -215,10 +220,11 @@ public class MinigameEditScreen extends Screen {
     }
 
     private void saveCurrent() {
-        if (!remoteEditable || !MenuPermissions.canEditRemoteConfigs()) {
+        if (!remoteEditable || !MenuPermissions.canEditRemoteConfigs(updateSession.scope())) {
             MenuPermissions.showDeniedMessage();
             return;
         }
+        ConfigUpdateContext.activate(updateSession);
         ConfigManager.getInstance().putMinigameConfig(minigame.id(), cfg);
     }
 
@@ -236,14 +242,24 @@ public class MinigameEditScreen extends Screen {
     }
 
     private void saveAndReturn() {
-        if (remoteEditable && MenuPermissions.canEditRemoteConfigs()) {
-            if (!commitFields()) return;
-            ConfigManager.getInstance().setMinigameConfig(minigame.id(), cfg);
-            var result = ConfigManager.getInstance().save();
-            com.habitrain.core.client.config.ClientConfigSubmission.show(result);
-            if (!result.successful() && result.status() != com.habitrain.core.config.ConfigSaveResult.Status.SUBMITTING) return;
+        if (!remoteEditable || !MenuPermissions.canEditRemoteConfigs(updateSession.scope())) {
+            Minecraft.getInstance().setScreen(parent);
+            return;
         }
-        Minecraft.getInstance().setScreen(parent);
+        if (!commitFields()) return;
+        var connection = Minecraft.getInstance().getConnection();
+        saveFlow.saveAndClose(
+                () -> {
+                    ConfigUpdateContext.activate(updateSession);
+                    ConfigManager.getInstance().setMinigameConfig(minigame.id(), cfg);
+                    var result = ConfigManager.getInstance().save(updateSession.scope(), updateSession.sceneMapKey());
+                    com.habitrain.core.client.config.ClientConfigSubmission.show(result);
+                    return result;
+                },
+                com.habitrain.core.client.config.ClientConfigSubmission::onCompletion,
+                () -> Minecraft.getInstance().screen == this && Minecraft.getInstance().getConnection() == connection,
+                () -> Minecraft.getInstance().setScreen(parent),
+                null);
     }
 
     @Override

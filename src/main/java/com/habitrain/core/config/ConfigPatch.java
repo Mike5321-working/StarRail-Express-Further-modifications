@@ -33,6 +33,40 @@ public final class ConfigPatch {
         }
     }
     public static boolean empty(JsonObject patch) { return patch.getAsJsonObject("set").size() == 0 && patch.getAsJsonArray("remove").isEmpty(); }
+
+    /**
+     * Compares two JSON trees while preserving key insertion order on {@link JsonObject}s.
+     * Gson's {@link JsonObject#equals(Object)} ignores key ordering, which caused pure mode/map
+     * reordering patches to be misclassified as {@code NO_CHANGE}.
+     */
+    public static boolean equalsPreservingOrder(JsonElement a, JsonElement b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (a.isJsonObject() && b.isJsonObject()) {
+            JsonObject oa = a.getAsJsonObject();
+            JsonObject ob = b.getAsJsonObject();
+            if (oa.size() != ob.size()) return false;
+            var itA = oa.entrySet().iterator();
+            var itB = ob.entrySet().iterator();
+            while (itA.hasNext() && itB.hasNext()) {
+                var ea = itA.next();
+                var eb = itB.next();
+                if (!ea.getKey().equals(eb.getKey())) return false;
+                if (!equalsPreservingOrder(ea.getValue(), eb.getValue())) return false;
+            }
+            return !itA.hasNext() && !itB.hasNext();
+        }
+        if (a.isJsonArray() && b.isJsonArray()) {
+            JsonArray aa = a.getAsJsonArray();
+            JsonArray ab = b.getAsJsonArray();
+            if (aa.size() != ab.size()) return false;
+            for (int i = 0; i < aa.size(); i++) {
+                if (!equalsPreservingOrder(aa.get(i), ab.get(i))) return false;
+            }
+            return true;
+        }
+        return a.equals(b);
+    }
     public static JsonObject apply(JsonObject current, JsonObject patch, ConfigUpdateScope scope, String sceneMap) {
         JsonInputLimits.check(current);
         JsonInputLimits.check(patch);

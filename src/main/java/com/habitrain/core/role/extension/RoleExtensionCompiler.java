@@ -592,6 +592,68 @@ public final class RoleExtensionCompiler {
         applyResolved(self, rel.related(), resolve, SRERole::addBothRelatedRole);
     }
 
+    /**
+     * Applies a compiled MODIFY relation snapshot to {@code self}, removing any baseline relations
+     * that were deleted by {@code REMOVE}/{@code REPLACE_ALL} patches (including reverse links on
+     * counterparts) while preserving reverse links added independently by other roles.
+     */
+    public static void syncModifiedRelations(SRERole self, @Nullable RoleBaseline baseline,
+                                             RoleRelationProfile rel,
+                                             Function<RoleKey, SRERole> resolve) {
+        if (self == null || rel == null || resolve == null) {
+            return;
+        }
+        unlinkRemovedOccupation(self, baseline == null ? List.of() : baseline.occupationKeys(), rel.occupation(), resolve);
+        unlinkRemovedOpposing(self, baseline == null ? List.of() : baseline.opposingKeys(), rel.opposing(), resolve);
+        unlinkRemovedRelated(self, baseline == null ? List.of() : baseline.relatedKeys(), rel.related(), resolve);
+        linkRelations(self, rel, resolve);
+    }
+
+    private static void unlinkRemovedOccupation(SRERole self, List<RoleKey> baselineKeys,
+                                                List<RoleKey> desiredKeys, Function<RoleKey, SRERole> resolve) {
+        Set<RoleKey> desired = new HashSet<>(desiredKeys);
+        for (RoleKey oldKey : baselineKeys) {
+            if (desired.contains(oldKey)) continue;
+            SRERole other = resolve.apply(oldKey);
+            if (other != null) {
+                self.occupationRoles.remove(other);
+                other.occupationedRoles.remove(self);
+            } else {
+                self.occupationRoles.removeIf(r -> r != null && r.identifier() != null && oldKey.location().equals(r.identifier()));
+            }
+        }
+    }
+
+    private static void unlinkRemovedOpposing(SRERole self, List<RoleKey> baselineKeys,
+                                              List<RoleKey> desiredKeys, Function<RoleKey, SRERole> resolve) {
+        Set<RoleKey> desired = new HashSet<>(desiredKeys);
+        for (RoleKey oldKey : baselineKeys) {
+            if (desired.contains(oldKey)) continue;
+            SRERole other = resolve.apply(oldKey);
+            if (other != null) {
+                self.opposingRoles.remove(other);
+                other.opposingRoles.remove(self);
+            } else {
+                self.opposingRoles.removeIf(r -> r != null && r.identifier() != null && oldKey.location().equals(r.identifier()));
+            }
+        }
+    }
+
+    private static void unlinkRemovedRelated(SRERole self, List<RoleKey> baselineKeys,
+                                             List<RoleKey> desiredKeys, Function<RoleKey, SRERole> resolve) {
+        Set<RoleKey> desired = new HashSet<>(desiredKeys);
+        for (RoleKey oldKey : baselineKeys) {
+            if (desired.contains(oldKey)) continue;
+            SRERole other = resolve.apply(oldKey);
+            if (other != null) {
+                self.relatedRoles.remove(other);
+                other.relatedRoles.remove(self);
+            } else {
+                self.relatedRoles.removeIf(r -> r != null && r.identifier() != null && oldKey.location().equals(r.identifier()));
+            }
+        }
+    }
+
     private static void applyResolved(SRERole self, List<RoleKey> keys,
                                       Function<RoleKey, SRERole> resolve,
                                       BiConsumer<SRERole, SRERole> apply) {

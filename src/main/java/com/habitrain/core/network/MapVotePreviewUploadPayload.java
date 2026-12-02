@@ -9,7 +9,7 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 
 /** OP-only C2S upload of one normalized PNG for a map-vote introduction page. */
-public record MapVotePreviewUploadPayload(String mapId, String previousPreviewPath, byte[] pngBytes)
+public record MapVotePreviewUploadPayload(long requestId, String mapId, String previousPreviewPath, byte[] pngBytes)
         implements CustomPacketPayload {
 
     public static final int MAX_MAP_ID_LENGTH = 128;
@@ -20,6 +20,10 @@ public record MapVotePreviewUploadPayload(String mapId, String previousPreviewPa
     public static final StreamCodec<FriendlyByteBuf, MapVotePreviewUploadPayload> CODEC =
             StreamCodec.ofMember(MapVotePreviewUploadPayload::write, MapVotePreviewUploadPayload::new);
 
+    public MapVotePreviewUploadPayload(String mapId, String previousPreviewPath, byte[] pngBytes) {
+        this(0L, mapId, previousPreviewPath, pngBytes);
+    }
+
     public MapVotePreviewUploadPayload {
         mapId = mapId == null ? "" : mapId;
         previousPreviewPath = previousPreviewPath == null ? "" : previousPreviewPath;
@@ -27,7 +31,7 @@ public record MapVotePreviewUploadPayload(String mapId, String previousPreviewPa
     }
 
     private MapVotePreviewUploadPayload(FriendlyByteBuf buffer) {
-        this(readMapId(buffer), buffer.readUtf(MAX_PREVIEW_PATH_LENGTH), readPng(buffer));
+        this(buffer.readVarLong(), readMapId(buffer), buffer.readUtf(MAX_PREVIEW_PATH_LENGTH), readPng(buffer));
     }
 
     private static String readMapId(FriendlyByteBuf buffer) {
@@ -54,6 +58,7 @@ public record MapVotePreviewUploadPayload(String mapId, String previousPreviewPa
         if (pngBytes.length <= 0 || pngBytes.length > MapVoteProfilePayload.MAX_PREVIEW_BYTES) {
             throw new EncoderException("Invalid map preview upload length: " + pngBytes.length);
         }
+        buffer.writeVarLong(requestId);
         buffer.writeUtf(mapId, MAX_MAP_ID_LENGTH);
         buffer.writeUtf(previousPreviewPath, MAX_PREVIEW_PATH_LENGTH);
         buffer.writeVarInt(pngBytes.length);

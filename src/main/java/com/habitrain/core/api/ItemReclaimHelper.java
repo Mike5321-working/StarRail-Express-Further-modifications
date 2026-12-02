@@ -106,7 +106,8 @@ public final class ItemReclaimHelper {
         reclaim(player, fullId, null);
     }
 
-    private static void reclaim(Player player, String fullId, UUID instanceId) {
+    /** Reclaims tagged items for one specific task assignment instance (used across offline/restart reclaim). */
+    public static void reclaim(Player player, String fullId, UUID instanceId) {
         if (player == null || fullId == null || fullId.isBlank()) return;
         UUID ownerId = player.getUUID();
         Predicate<ItemStack> owned = stack -> matchesReclaimGrant(stack, fullId, ownerId, instanceId, true);

@@ -2,6 +2,7 @@ package com.habitrain.core.game.sre.role.sins.component;
 
 import com.habitrain.core.HabiTrainCore;
 import com.habitrain.core.game.sre.role.HabiRoles;
+import com.habitrain.core.game.sre.role.HabiRoundSession;
 import com.habitrain.core.game.sre.role.sins.SevenSins;
 import com.habitrain.core.game.sre.role.sins.item.GreedPouchItem;
 import com.habitrain.core.game.sre.role.sins.win.SinVictoryHooks;
@@ -14,13 +15,16 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.ladysnake.cca.api.v3.component.ComponentKey;
 import org.ladysnake.cca.api.v3.component.ComponentRegistry;
 import org.ladysnake.cca.api.v3.component.tick.ServerTickingComponent;
@@ -32,6 +36,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Greed's bound collection and round state. */
 public final class GreedComponent implements RoleComponent, ServerTickingComponent {
@@ -50,6 +56,7 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
     private long lastPouchResyncTick = -1;
     private boolean estateDistributed;
     private int incomeRemainder;
+    private @Nullable String activeRoundId;
 
     public GreedComponent(Player player) {
         this.player = player;
@@ -106,6 +113,7 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
         if (pouch.isEmpty() || GreedPouchItem.insert(pouch, stored.copy()) == 0) return false;
         storedItems.add(stored);
         boolean fresh = collectedTypeIds.add(itemId);
+        saveSnapshotForCurrentPlayer();
         KEY.sync(self);
         GreedPouchItem.setCustomDataBackup(pouch, storedItems, self.registryAccess());
         if (fresh && announce) {
@@ -129,8 +137,10 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
         if (!(player instanceof ServerPlayer sp) || !(sp.level() instanceof ServerLevel level)) {
             return;
         }
+        activeRoundId = HabiRoundSession.currentRoundId(level);
         targetCount = computeTarget(level);
-        givePouch(sp);
+        givePouch(sp, activeRoundId);
+        saveSnapshot(level.dimension(), activeRoundId, sp.getUUID());
         sp.displayClientMessage(
                 Component.translatable(
                         "message.habitrain_core.sin_greed.target",
@@ -142,11 +152,100 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
         KEY.sync(player);
     }
 
+    /**
+     * Same-round reconnect recovery: adopts the player's intact same-round bound pouch
+     * (preserving exact physical ItemStack components and counts), removes stale pouches
+     * from earlier rounds and merges duplicates, and falls back to fresh {@link #init()}
+     * only when no same-round pouch or state exists.
+     */
+    public void restoreOnReconnect(ServerPlayer sp, @Nullable String roundId) {
+        if (sp == null || !(sp.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String effectiveRound = (roundId != null && !roundId.isBlank())
+                ? roundId
+                : HabiRoundSession.currentRoundId(level);
+        var reconciled = GreedReconnectStore.reconcileOnReconnect(
+                sp, sp.registryAccess(), level.dimension(), effectiveRound, computeTarget(level));
+        if (!reconciled.restored()) {
+            init();
+            return;
+        }
+        activeRoundId = effectiveRound;
+        targetCount = reconciled.targetCount();
+        storedItems.clear();
+        storedItems.addAll(reconciled.storedItems());
+        collectedTypeIds.clear();
+        collectedTypeIds.addAll(reconciled.collectedTypeIds());
+        pouchGiven = reconciled.pouchGiven();
+        collectionComplete = reconciled.collectionComplete();
+        estateDistributed = reconciled.estateDistributed();
+        incomeRemainder = reconciled.incomeRemainder();
+        lastPouchResyncTick = -1;
+        if (reconciled.needsNewPouch()) {
+            givePouch(sp, effectiveRound);
+        }
+        saveSnapshot(level.dimension(), effectiveRound, sp.getUUID());
+        KEY.sync(sp);
+    }
+
+    /** Retires Greed state when the player loses the role or joins as another role. */
+    public static void retireRole(@Nullable Player player) {
+        if (player == null) return;
+        GreedReconnectStore.clearPlayer(player.getUUID());
+        try {
+            var inv = player.getInventory();
+            for (int i = 0; i < inv.getContainerSize(); i++) {
+                if (GreedPouchItem.isBoundPouchOf(player, inv.getItem(i))) {
+                    inv.setItem(i, ItemStack.EMPTY);
+                }
+            }
+            if (player.containerMenu != null && GreedPouchItem.isBoundPouchOf(player, player.containerMenu.getCarried())) {
+                player.containerMenu.setCarried(ItemStack.EMPTY);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            KEY.get(player).clear();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void clearPlayerSnapshots(@Nullable UUID playerId) {
+        GreedReconnectStore.clearPlayer(playerId);
+    }
+
+    public static void resetRound(@Nullable ResourceKey<Level> dimension) {
+        GreedReconnectStore.resetRound(dimension);
+    }
+
+    public static void clearRuntimeState() {
+        GreedReconnectStore.clearAll();
+    }
+
+    private void saveSnapshot(@Nullable ResourceKey<Level> dimension, @Nullable String roundId, @Nullable UUID playerId) {
+        GreedReconnectStore.save(dimension, roundId, playerId,
+                new GreedReconnectStore.Snapshot(
+                        targetCount, storedItems, collectedTypeIds,
+                        pouchGiven, collectionComplete, estateDistributed, incomeRemainder));
+    }
+
+    private void saveSnapshotForCurrentPlayer() {
+        if (player == null || !(player.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String roundId = activeRoundId != null ? activeRoundId : HabiRoundSession.currentRoundId(level);
+        if (roundId != null) {
+            activeRoundId = roundId;
+            saveSnapshot(level.dimension(), roundId, player.getUUID());
+        }
+    }
+
     @Override
     public void clear() {
         boolean dirty = targetCount != 0 || !collectedTypeIds.isEmpty() || !storedItems.isEmpty()
                 || pouchGiven || collectionComplete || lastPouchResyncTick != -1
-                || estateDistributed || incomeRemainder != 0;
+                || estateDistributed || incomeRemainder != 0 || activeRoundId != null;
         if (!dirty) {
             return;
         }
@@ -158,7 +257,8 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
         lastPouchResyncTick = -1;
         estateDistributed = false;
         incomeRemainder = 0;
-        if (!player.level().isClientSide()) {
+        activeRoundId = null;
+        if (player != null && player.level() != null && !player.level().isClientSide()) {
             try {
                 KEY.sync(player);
             } catch (Throwable ignored) {
@@ -177,12 +277,14 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
     public boolean claimEstate() {
         if (estateDistributed) return false;
         estateDistributed = true;
+        saveSnapshotForCurrentPlayer();
         return true;
     }
 
     public int tax(int amount, boolean innocent) {
         var share = GreedPolicy.incomeShare(amount, innocent, incomeRemainder);
         incomeRemainder = share.remainder();
+        saveSnapshotForCurrentPlayer();
         return share.coins();
     }
 
@@ -215,6 +317,15 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
     }
 
     private void givePouch(ServerPlayer sp) {
+        String roundId = activeRoundId;
+        if (roundId == null && sp.level() instanceof ServerLevel level) {
+            roundId = HabiRoundSession.currentRoundId(level);
+            activeRoundId = roundId;
+        }
+        givePouch(sp, roundId);
+    }
+
+    private void givePouch(ServerPlayer sp, @Nullable String roundId) {
         // Remove previous own pouches to avoid duplicates on re-init
         for (int i = 0; i < sp.getInventory().getContainerSize(); i++) {
             ItemStack s = sp.getInventory().getItem(i);
@@ -222,7 +333,7 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
                 sp.getInventory().setItem(i, ItemStack.EMPTY);
             }
         }
-        ItemStack pouch = GreedPouchItem.createBoundPouch(sp);
+        ItemStack pouch = GreedPouchItem.createBoundPouch(sp, roundId);
         if (!sp.getInventory().add(pouch)) {
             // Prefer keep on player; if full, force into slot 0 and preserve the
             // displaced item by dropping it instead of silently overwriting it.
@@ -234,8 +345,9 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
         }
         pouchGiven = true;
         GreedPouchItem.setStoredItems(pouch, storedItems, sp.registryAccess());
-        HabiTrainCore.LOGGER.info("[Greed] gave bound pouch to {} target={}",
-                sp.getGameProfile().getName(), targetCount);
+        saveSnapshotForCurrentPlayer();
+        HabiTrainCore.LOGGER.info("[Greed] gave bound pouch to {} target={} round={}",
+                sp.getGameProfile().getName(), targetCount, roundId);
     }
 
     /**
@@ -300,6 +412,7 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
         // The threshold remains fixed for this round.
         if (collectedTypeIds.size() < targetCount) return;
         collectionComplete = true;
+        saveSnapshotForCurrentPlayer();
         KEY.sync(self);
         if (!(self.level() instanceof ServerLevel level)) return;
         self.displayClientMessage(
@@ -389,6 +502,7 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
             storedItems.addAll(ledger.stream().map(ItemStack::copy).toList());
             rebuildCollectedTypes();
             GreedPouchItem.setStoredItems(pouch, storedItems, self.registryAccess());
+            saveSnapshotForCurrentPlayer();
             KEY.sync(self);
             return;
         }
@@ -433,6 +547,7 @@ public final class GreedComponent implements RoleComponent, ServerTickingCompone
         // into capacity opened by a removed visible entry.
         GreedPouchItem.setCustomDataBackup(pouch, storedItems, self.registryAccess());
         GreedPouchItem.fillBundleFromLedger(pouch, storedItems);
+        saveSnapshotForCurrentPlayer();
         KEY.sync(self);
 
         if (!newly.isEmpty()) {

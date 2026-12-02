@@ -30,7 +30,9 @@ public class ModeAllowedMapsScreen extends Screen {
 
     private final Screen parent;
     private final String modeId;
+    private final ConfigUpdateContext.Session updateSession;
     private final boolean remoteEditable;
+    private final ClientEditorSaveFlow saveFlow = new ClientEditorSaveFlow();
 
     private final List<String> mapIds = new ArrayList<>();
     private final Set<String> selected = new LinkedHashSet<>();
@@ -53,7 +55,8 @@ public class ModeAllowedMapsScreen extends Screen {
         super(Component.literal("可选地图 — " + modeId));
         this.parent = parent;
         this.modeId = modeId;
-        this.remoteEditable = MenuPermissions.canEditRemoteConfigs();
+        this.updateSession = parent instanceof ConfigMenuScreen menu ? menu.updateSession() : ConfigUpdateContext.current();
+        this.remoteEditable = MenuPermissions.canEditRemoteConfigs(updateSession.scope());
         loadFromSettings();
     }
 
@@ -84,6 +87,7 @@ public class ModeAllowedMapsScreen extends Screen {
     @Override
     protected void init() {
         super.init();
+        ConfigUpdateContext.activate(updateSession);
         ConfigManager.getInstance().beginClientEditing();
         backBtn = Button.builder(Component.literal("§7← 返回"), b -> onClose())
                 .bounds(PAD, 4, 70, 18).build();
@@ -96,8 +100,17 @@ public class ModeAllowedMapsScreen extends Screen {
         addRenderableWidget(clearBtn);
 
         saveBtn = Button.builder(Component.literal("§a保存"), b -> {
-            if (!remoteEditable) { MenuPermissions.showDeniedMessage(); return; }
-            if (commitSave()) Minecraft.getInstance().setScreen(parent);
+            if (!remoteEditable || !MenuPermissions.canEditRemoteConfigs(updateSession.scope())) {
+                MenuPermissions.showDeniedMessage();
+                return;
+            }
+            var connection = Minecraft.getInstance().getConnection();
+            saveFlow.saveAndClose(
+                    this::commitSaveResult,
+                    com.habitrain.core.client.config.ClientConfigSubmission::onCompletion,
+                    () -> Minecraft.getInstance().screen == this && Minecraft.getInstance().getConnection() == connection,
+                    () -> Minecraft.getInstance().setScreen(parent),
+                    null);
         }).bounds(-10000, -10000, 80, 20).build();
         addRenderableWidget(saveBtn);
 
@@ -109,18 +122,20 @@ public class ModeAllowedMapsScreen extends Screen {
 
     @Override
     public void removed() {
+        saveFlow.invalidate();
         ConfigManager.getInstance().endClientEditing();
         super.removed();
     }
 
-    private boolean commitSave() {
+    private com.habitrain.core.config.ConfigSaveResult commitSaveResult() {
+        ConfigUpdateContext.activate(updateSession);
         ModeMapVoteSettings s = settings();
         ModeVoteEntry mode = s.modes.computeIfAbsent(modeId, k -> ModeVoteEntry.createDefault());
         mode.allowedMaps = new ArrayList<>(selected);
         ConfigManager.getInstance().setModeMapVoteSettings(s);
-        var result = ConfigManager.getInstance().save();
+        var result = ConfigManager.getInstance().save(updateSession.scope(), updateSession.sceneMapKey());
         com.habitrain.core.client.config.ClientConfigSubmission.show(result);
-        return result.successful() || result.status() == com.habitrain.core.config.ConfigSaveResult.Status.SUBMITTING;
+        return result;
     }
 
     @Override

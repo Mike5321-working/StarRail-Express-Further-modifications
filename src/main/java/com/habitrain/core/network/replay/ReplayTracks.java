@@ -23,7 +23,10 @@ public final class ReplayTracks {
     public static final int MAX_TRACK = 2048;
     public static final int MAX_V2_BYTES = 512 * 1024;
     public static final int MAX_TRACK_V2 = 24_000;
-    private static final int MAX_V2_UNCOMPRESSED = 8 * 1024 * 1024;
+    public static final int MAX_V2_UNCOMPRESSED = 8 * 1024 * 1024;
+    public static final int MAX_V2_ITEM_DICT = 4096;
+    public static final int MAX_V2_DISGUISE_DICT = 1024;
+    public static final int MAX_V2_ITEM_UTF_LEN = 128;
     private static final int IMPULSE_ACTIONS = ACT_SWING_MAIN | ACT_SWING_OFF | ACT_HURT_FLASH;
 
     // 4-byte v2 magic: first byte 0xFF followed by 'H'(0x48) cannot be a valid v1 track count (<= 2048).
@@ -292,10 +295,14 @@ public final class ReplayTracks {
             }
             work.add(copy);
         }
+        boolean clampDicts = false;
         while (true) {
-            byte[] encoded = serializeV2(work);
-            if (encoded.length <= budget) {
-                return new Encoding(encoded, thinned);
+            V2Serialized serialized = serializeV2(work, clampDicts);
+            if (serialized.bytes().length <= budget
+                    && serialized.rawBytes() <= MAX_V2_UNCOMPRESSED
+                    && serialized.itemCount() <= MAX_V2_ITEM_DICT
+                    && serialized.disguiseCount() <= MAX_V2_DISGUISE_DICT) {
+                return new Encoding(serialized.bytes(), thinned || serialized.dictClamped());
             }
             int prevTotal = totalSamples(work);
             thinned = true;
@@ -307,12 +314,27 @@ public final class ReplayTracks {
                 for (var t : work) forceThin(t, Collections.emptyNavigableSet());
             }
             if (totalSamples(work) >= prevTotal) {
-                throw new IllegalArgumentException("Replay v2 tracks exceed budget (" + budget + ") after maximum thinning");
+                if (!clampDicts && (serialized.itemCount() > MAX_V2_ITEM_DICT
+                        || serialized.disguiseCount() > MAX_V2_DISGUISE_DICT)) {
+                    clampDicts = true;
+                    continue;
+                }
+                throw new IllegalArgumentException("Replay v2 tracks exceed budget (" + budget
+                        + ", raw=" + serialized.rawBytes()
+                        + ", items=" + serialized.itemCount()
+                        + ", disguises=" + serialized.disguiseCount() + ") after maximum thinning");
             }
         }
     }
 
-    private static byte[] serializeV2(List<List<Sample>> tracks) {
+    private record V2Serialized(byte[] bytes, int rawBytes, int itemCount, int disguiseCount, boolean dictClamped) {}
+
+    private static String normalizeItemId(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        return raw.length() <= MAX_V2_ITEM_UTF_LEN ? raw : raw.substring(0, MAX_V2_ITEM_UTF_LEN);
+    }
+
+    private static V2Serialized serializeV2(List<List<Sample>> tracks, boolean clampDicts) {
         List<String> items = new ArrayList<>();
         Map<String, Integer> itemIdx = new HashMap<>();
         items.add("");
@@ -320,28 +342,48 @@ public final class ReplayTracks {
 
         List<UUID> disguises = new ArrayList<>();
         Map<UUID, Integer> disguiseIdx = new HashMap<>();
+        boolean dictClamped = false;
 
         for (var track : tracks) {
             for (Sample s : track) {
-                if (!itemIdx.containsKey(s.mainHandItemId())) {
-                    itemIdx.put(s.mainHandItemId(), items.size());
-                    items.add(s.mainHandItemId());
+                String mainItem = normalizeItemId(s.mainHandItemId());
+                if (!itemIdx.containsKey(mainItem)) {
+                    if (!clampDicts || items.size() < MAX_V2_ITEM_DICT) {
+                        itemIdx.put(mainItem, items.size());
+                        items.add(mainItem);
+                    } else {
+                        dictClamped = true;
+                    }
                 }
-                if (!itemIdx.containsKey(s.offHandItemId())) {
-                    itemIdx.put(s.offHandItemId(), items.size());
-                    items.add(s.offHandItemId());
+                String offItem = normalizeItemId(s.offHandItemId());
+                if (!itemIdx.containsKey(offItem)) {
+                    if (!clampDicts || items.size() < MAX_V2_ITEM_DICT) {
+                        itemIdx.put(offItem, items.size());
+                        items.add(offItem);
+                    } else {
+                        dictClamped = true;
+                    }
                 }
                 if (s.disguiseTargetUuid() != null && !disguiseIdx.containsKey(s.disguiseTargetUuid())) {
-                    disguiseIdx.put(s.disguiseTargetUuid(), disguises.size());
-                    disguises.add(s.disguiseTargetUuid());
+                    if (!clampDicts || disguises.size() < MAX_V2_DISGUISE_DICT) {
+                        disguiseIdx.put(s.disguiseTargetUuid(), disguises.size());
+                        disguises.add(s.disguiseTargetUuid());
+                    } else {
+                        dictClamped = true;
+                    }
                 }
             }
+        }
+
+        if (!clampDicts && (items.size() > MAX_V2_ITEM_DICT || disguises.size() > MAX_V2_DISGUISE_DICT)) {
+            // Short-circuit serialization so the caller immediately enters the thinning/clamping loop.
+            return new V2Serialized(new byte[0], 0, items.size(), disguises.size(), false);
         }
 
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
         try {
             buf.writeVarInt(items.size());
-            for (String item : items) buf.writeUtf(item, 128);
+            for (String item : items) buf.writeUtf(item, MAX_V2_ITEM_UTF_LEN);
             buf.writeVarInt(disguises.size());
             for (UUID id : disguises) buf.writeUUID(id);
 
@@ -358,9 +400,10 @@ public final class ReplayTracks {
                     signed(buf, s.position().z() - z);
                     buf.writeByte(s.yaw()).writeByte(s.flags());
 
-                    int mainId = itemIdx.get(s.mainHandItemId());
-                    int offId = itemIdx.get(s.offHandItemId());
-                    int disgId = s.disguiseTargetUuid() == null ? 0 : disguiseIdx.get(s.disguiseTargetUuid()) + 1;
+                    int mainId = itemIdx.getOrDefault(normalizeItemId(s.mainHandItemId()), 0);
+                    int offId = itemIdx.getOrDefault(normalizeItemId(s.offHandItemId()), 0);
+                    Integer disgMapped = s.disguiseTargetUuid() == null ? null : disguiseIdx.get(s.disguiseTargetUuid());
+                    int disgId = disgMapped == null ? 0 : disgMapped + 1;
 
                     int mask = 0;
                     if (s.pitch() != prevPitch) mask |= 1;
@@ -386,7 +429,11 @@ public final class ReplayTracks {
                     z = s.position().z();
                 }
             }
-            byte[] raw = new byte[buf.readableBytes()];
+            int rawBytes = buf.readableBytes();
+            if (rawBytes > MAX_V2_UNCOMPRESSED) {
+                return new V2Serialized(new byte[0], rawBytes, items.size(), disguises.size(), dictClamped);
+            }
+            byte[] raw = new byte[rawBytes];
             buf.readBytes(raw);
             byte[] gz = ReplayGameSoundData.gzip(raw);
             byte[] out = new byte[4 + gz.length];
@@ -395,7 +442,7 @@ public final class ReplayTracks {
             out[2] = MAGIC_2;
             out[3] = MAGIC_3;
             System.arraycopy(gz, 0, out, 4, gz.length);
-            return out;
+            return new V2Serialized(out, rawBytes, items.size(), disguises.size(), dictClamped);
         } finally {
             buf.release();
         }
@@ -470,12 +517,12 @@ public final class ReplayTracks {
         var buf = new FriendlyByteBuf(Unpooled.wrappedBuffer(raw));
         try {
             int itemCount = buf.readVarInt();
-            if (itemCount < 1 || itemCount > 4096) throw new IllegalArgumentException("Bad item dict size");
+            if (itemCount < 1 || itemCount > MAX_V2_ITEM_DICT) throw new IllegalArgumentException("Bad item dict size");
             List<String> items = new ArrayList<>(itemCount);
-            for (int i = 0; i < itemCount; i++) items.add(buf.readUtf(128));
+            for (int i = 0; i < itemCount; i++) items.add(buf.readUtf(MAX_V2_ITEM_UTF_LEN));
 
             int disgCount = buf.readVarInt();
-            if (disgCount < 0 || disgCount > 1024) throw new IllegalArgumentException("Bad disguise dict size");
+            if (disgCount < 0 || disgCount > MAX_V2_DISGUISE_DICT) throw new IllegalArgumentException("Bad disguise dict size");
             List<UUID> disguises = new ArrayList<>(disgCount);
             for (int i = 0; i < disgCount; i++) disguises.add(buf.readUUID());
 

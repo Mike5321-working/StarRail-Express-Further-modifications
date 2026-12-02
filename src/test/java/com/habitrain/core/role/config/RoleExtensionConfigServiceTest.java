@@ -226,4 +226,40 @@ class RoleExtensionConfigServiceTest {
         assertEquals(ENTRY_A,
                 RoleExtensionConfigService.INSTANCE.winnerFor("sre:vigilante#spawn.defaultMax"));
     }
+
+    @Test
+    void malformedFieldTypesAndUnsupportedVersionsAreRejectedWithoutDroppingRules() throws Exception {
+        File cfg = tmp.resolve("strict_role_v2.json").toFile();
+        RoleExtensionConfigService.INSTANCE.setConfigFileForTests(cfg);
+        RoleExtensionConfigService.INSTANCE.setProviderEnabled(PROVIDER, false);
+        RoleExtensionConfigService.INSTANCE.setEntryEnabled(ENTRY_B, false);
+        RoleExtensionConfigService.INSTANCE.setConflictWinner("sre:vigilante#spawn.defaultMax", ENTRY_A);
+
+        // C2S / applyFromJson rejects wrong-shaped fields instead of silently resetting rules to default
+        assertFalse(RoleExtensionConfigService.INSTANCE.applyFromJson(
+                "{\"version\":1,\"roleExtensionsV2\":{\"enabled\":true,\"providers\":[]}}"));
+        assertFalse(RoleExtensionConfigService.INSTANCE.applyFromJson(
+                "{\"version\":1,\"roleExtensionsV2\":{\"enabled\":\"false\",\"providers\":{}}}"));
+        assertFalse(RoleExtensionConfigService.INSTANCE.applyFromJson(
+                "{\"version\":1,\"roleExtensionsV2\":{\"providers\":{\"example\":\"false\"}}}"));
+        assertFalse(RoleExtensionConfigService.INSTANCE.applyFromJson(
+                "{\"version\":1,\"roleExtensionsV2\":{\"entries\":{\"e\":123}}}"));
+        assertFalse(RoleExtensionConfigService.INSTANCE.applyFromJson(
+                "{\"version\":1,\"roleExtensionsV2\":{\"conflictWinners\":{\"k\":true}}}"));
+        assertFalse(RoleExtensionConfigService.INSTANCE.applyFromJson(
+                "{\"version\":99,\"roleExtensionsV2\":{\"enabled\":true}}"));
+
+        // All existing rules remain intact after rejected C2S updates
+        assertFalse(RoleExtensionConfigService.INSTANCE.isProviderEnabled(PROVIDER));
+        assertFalse(RoleExtensionConfigService.INSTANCE.isEntryEnabled(ENTRY_B));
+        assertEquals(ENTRY_A, RoleExtensionConfigService.INSTANCE.winnerFor("sre:vigilante#spawn.defaultMax"));
+
+        // Disk reload with wrong-shaped field quarantines bad file and preserves last good in-memory rules
+        Files.writeString(cfg.toPath(),
+                "{\"version\":1,\"roleExtensionsV2\":{\"enabled\":true,\"providers\":\"bad\"}}");
+        RoleExtensionConfigService.INSTANCE.load();
+        assertFalse(RoleExtensionConfigService.INSTANCE.isProviderEnabled(PROVIDER));
+        assertFalse(RoleExtensionConfigService.INSTANCE.isEntryEnabled(ENTRY_B));
+        assertEquals(ENTRY_A, RoleExtensionConfigService.INSTANCE.winnerFor("sre:vigilante#spawn.defaultMax"));
+    }
 }

@@ -767,10 +767,14 @@ public final class DroneOperatorService {
         if (drone == null || drone.isRemoved() || drone.chargeTicks() > 0
                 || (drone.droneMode() != ReconDroneEntity.MODE_ACTIVE && !drone.isCrashed())
                 || !canInteractAtCloseRange(player, drone)) return;
-        if (!HabiRoleItems.consumeDroneBattery(player)) {
-            player.displayClientMessage(DroneMessages.create("message.habitrain_core.drone.no_spare_battery"), true);
+        if (!DroneRules.canStartMagneticBatterySwap(drone.battery(), HabiRoleItems.countDroneBatteries(player), true)) {
+            if (HabiRoleItems.countDroneBatteries(player) <= 0) {
+                player.displayClientMessage(DroneMessages.create("message.habitrain_core.drone.no_spare_battery"), true);
+            }
             return;
         }
+        // Do NOT consume the spare battery on swap start: only consume atomically at MODE_SWAPPING commit
+        // so distance abort, meeting stow, or disconnect never eats a spare battery without recharging.
         state.fpvActive = false;
         drone.setOperatorPiloting(false);
         Vec3 hoverSpot = magneticSwapHoverPos(player);
@@ -1285,19 +1289,32 @@ public final class DroneOperatorService {
         }
 
         if (mode == ReconDroneEntity.MODE_SWAPPING) {
-            if (!canInteractAtCloseRange(player, drone) && player.distanceToSqr(drone) > 9.0D) {
+            boolean withinSwapRange = canInteractAtCloseRange(player, drone) || player.distanceToSqr(drone) <= 9.0D;
+            int spares = HabiRoleItems.countDroneBatteries(player);
+            int rem = drone.modeTicks() - 1;
+            DroneRules.MagneticSwapStep step = DroneRules.stepMagneticBatterySwap(rem, withinSwapRange, spares);
+            if (step == DroneRules.MagneticSwapStep.ABORTED) {
                 drone.setDroneMode(drone.battery() > 0 ? ReconDroneEntity.MODE_ACTIVE : ReconDroneEntity.MODE_CRASHED, 0);
+                sendState(state);
+                state.lastDrainPerSec = 0.0F;
                 return;
             }
             Vec3 hoverSpot = magneticSwapHoverPos(player);
             drone.setPos(hoverSpot.x, hoverSpot.y, hoverSpot.z);
             drone.setYRot(player.getYRot() + 180.0F);
-            int rem = drone.modeTicks() - 1;
             if (rem % 5 == 0) {
                 player.serverLevel().sendParticles(ParticleTypes.ELECTRIC_SPARK,
                         drone.getX(), drone.getY() + 0.18D, drone.getZ(), 4, 0.14D, 0.08D, 0.14D, 0.03D);
             }
-            if (rem <= 0) {
+            if (step == DroneRules.MagneticSwapStep.COMMITTED) {
+                if (!HabiRoleItems.consumeDroneBattery(player)) {
+                    drone.setDroneMode(drone.battery() > 0 ? ReconDroneEntity.MODE_ACTIVE : ReconDroneEntity.MODE_CRASHED, 0);
+                    player.playNotifySound(SoundEvents.DISPENSER_FAIL, SoundSource.PLAYERS, 0.75F, 0.85F);
+                    player.displayClientMessage(DroneMessages.create("message.habitrain_core.drone.no_spare_battery"), true);
+                    sendState(state);
+                    state.lastDrainPerSec = 0.0F;
+                    return;
+                }
                 drone.setBattery(DroneRules.MAX_BATTERY);
                 state.frame.stowedBattery = DroneRules.MAX_BATTERY;
                 state.frame.drainAccumulator = 0.0D;

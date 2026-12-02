@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.ToIntFunction;
 
 /**
  * 客户端分片下载队列：按优先级调度，并以<b>有界窗口</b>允许同一时刻有多片在途。
@@ -84,6 +85,8 @@ public final class SceneAssetDownloadQueue {
         boolean queued;
         /** 下一个要请求的偏移；发出即推进。 */
         long nextRequestOffset;
+        /** 因写盘流水线暂满而暂停补窗；写盘进度释放容量后立即恢复，不消耗重试次数。 */
+        boolean backpressured;
 
         Ticket(AssetTransferRegistry.AssetEntry entry, Priority priority) {
             this.entry = entry;
@@ -112,6 +115,7 @@ public final class SceneAssetDownloadQueue {
     private final IntSupplier windowChunks;
     private final int backoffBaseMs;
     private final int backoffMaxMs;
+    private volatile ToIntFunction<AssetTransferRegistry.AssetEntry> writeCapacity = entry -> Integer.MAX_VALUE;
 
     @SuppressWarnings("unchecked")
     public SceneAssetDownloadQueue(LongSupplier clockNanos, Sender sender, FailureHandler failureHandler,
@@ -129,6 +133,11 @@ public final class SceneAssetDownloadQueue {
         for (int i = 0; i < lanes.length; i++) {
             lanes[i] = new ArrayDeque<>();
         }
+    }
+
+    /** Bounds per-ticket in-flight requests to remaining disk write pipeline capacity. */
+    public void setWriteCapacity(ToIntFunction<AssetTransferRegistry.AssetEntry> writeCapacity) {
+        this.writeCapacity = writeCapacity != null ? writeCapacity : entry -> Integer.MAX_VALUE;
     }
 
     /** 登记一个待下载条目并尝试填满窗口。 */
@@ -210,14 +219,50 @@ public final class SceneAssetDownloadQueue {
         }
     }
 
-    /** Only verified disk progress resets retries; receiving corrupt bytes is not progress. */
-    public void onBytesCommitted(AssetTransferRegistry.AssetEntry entry, long committedBytes) {
+    /** Only verified disk progress resets retries; returns true if a backpressured ticket can now resume sending. */
+    public boolean onBytesCommitted(AssetTransferRegistry.AssetEntry entry, long committedBytes) {
+        if (entry == null) return false;
         synchronized (lock) {
             Ticket ticket = tickets.get(entry.sha256());
-            if (ticket == null || ticket.entry != entry || committedBytes <= ticket.lastCommittedBytes) return;
-            ticket.lastCommittedBytes = committedBytes;
-            ticket.attempts = 0;
+            if (ticket == null || ticket.entry != entry) return false;
+            if (committedBytes > ticket.lastCommittedBytes) {
+                ticket.lastCommittedBytes = committedBytes;
+                ticket.attempts = 0;
+            }
+            if (ticket.backpressured && ticket.queued && canSendMoreForWriteCapacityLocked(ticket)) {
+                ticket.readyAtNanos = 0L;
+                return true;
+            }
+            return false;
         }
+    }
+
+    /**
+     * Local write pipeline is full (backpressure): rewind window to {@code acceptedBytes}
+     * without consuming any retry attempts, and resume once disk commits free capacity.
+     */
+    public void onWriteBackpressure(AssetTransferRegistry.AssetEntry entry, long offset) {
+        if (entry == null) return;
+        List<Exhausted> failures = new ArrayList<>(1);
+        synchronized (lock) {
+            Ticket ticket = tickets.get(entry.sha256());
+            if (ticket == null || ticket.entry != entry) return;
+            dropOutstandingLocked(ticket, offset);
+            resetWindowLocked(ticket);
+            ticket.backpressured = true;
+            requeueLocked(ticket, 0L);
+            pumpLocked(failures);
+        }
+        fire(failures);
+    }
+
+    /** Client thread: resume pumping after write commits release capacity. */
+    public void pump() {
+        List<Exhausted> failures = new ArrayList<>(2);
+        synchronized (lock) {
+            pumpLocked(failures);
+        }
+        fire(failures);
     }
 
     /** 服务端返回 BUSY：整窗回退并按提示退避，不消耗重试次数。 */
@@ -360,6 +405,19 @@ public final class SceneAssetDownloadQueue {
         return Math.max(0L, Math.min(cursor, entry.totalSize()));
     }
 
+    private int inFlightForTicketLocked(Ticket ticket) {
+        int count = 0;
+        for (Outstanding record : outstanding) {
+            if (record.ticket() == ticket) count++;
+        }
+        return count;
+    }
+
+    private boolean canSendMoreForWriteCapacityLocked(Ticket ticket) {
+        int capacity = Math.max(0, writeCapacity.applyAsInt(ticket.entry));
+        return inFlightForTicketLocked(ticket) < capacity;
+    }
+
     /** 填窗口：只要还有空槽位，就按优先级把下一片发出去。 */
     private void pumpLocked(List<Exhausted> failures) {
         long now = clockNanos.getAsLong();
@@ -372,6 +430,10 @@ public final class SceneAssetDownloadQueue {
             for (ArrayDeque<Ticket> lane : lanes) {
                 for (Ticket ticket : lane) {
                     if (ticket.readyAtNanos > now) continue;
+                    if (!canSendMoreForWriteCapacityLocked(ticket)) {
+                        ticket.backpressured = true;
+                        continue;
+                    }
                     candidate = ticket;
                     break search;
                 }
@@ -381,6 +443,7 @@ public final class SceneAssetDownloadQueue {
                 probeParked = false;
                 return;
             }
+            candidate.backpressured = false;
             if (!sendLocked(candidate, failures, now)) return;
         }
     }

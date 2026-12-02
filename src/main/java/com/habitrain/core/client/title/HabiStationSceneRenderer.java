@@ -117,7 +117,8 @@ public final class HabiStationSceneRenderer {
 
     // Interactive menu state
     private boolean draggingScrollbar = false;
-    private final List<HitRect> itemHits = new ArrayList<>();
+    private final List<HabiStationHitResolver.Hit> renderedHits = new ArrayList<>();
+    private PanelMode renderedHitPanel = PanelMode.MAIN;
     private HitRect menuViewportRect = new HitRect(0, 0, 0, 0);
     private HitRect activeListViewportRect = new HitRect(0, 0, 0, 0);
     private HitRect scrollbarRect = new HitRect(0, 0, 0, 0);
@@ -144,6 +145,7 @@ public final class HabiStationSceneRenderer {
         if (isResize) {
             return;
         }
+        renderedHits.clear();
         if (pendingReturnPanel != null && pendingReturnPanel != PanelMode.MAIN) {
             PanelMode restore = pendingReturnPanel;
             pendingReturnPanel = null;
@@ -170,6 +172,7 @@ public final class HabiStationSceneRenderer {
     public void onTitleScreenRemoved() {
         screenRemovedSinceInit = true;
         draggingScrollbar = false;
+        renderedHits.clear();
         subData.stopMultiplayerNetworking();
     }
 
@@ -178,6 +181,7 @@ public final class HabiStationSceneRenderer {
         activeTitleScreen = null;
         screenRemovedSinceInit = true;
         draggingScrollbar = false;
+        renderedHits.clear();
         transition.snapTo(PanelMode.MAIN);
         mpScroll.reset();
         spScroll.reset();
@@ -191,6 +195,7 @@ public final class HabiStationSceneRenderer {
     public void resetToMainForReplay() {
         pendingReturnPanel = null;
         draggingScrollbar = false;
+        renderedHits.clear();
         transition.snapTo(PanelMode.MAIN);
         subData.stopMultiplayerNetworking();
     }
@@ -297,6 +302,7 @@ public final class HabiStationSceneRenderer {
         int inRows = Math.max(1, lastMainEntryCount);
         subData.stopMultiplayerNetworking();
         draggingScrollbar = false;
+        renderedHits.clear();
         transition.transitionTo(PanelMode.MAIN, outRows, inRows);
         HabiBootAudioEngine.getInstance().playBack();
         return true;
@@ -333,6 +339,7 @@ public final class HabiStationSceneRenderer {
             inRows = Math.max(3, Math.min(8, subData.getWorldEntries().size() + 2));
         }
         draggingScrollbar = false;
+        renderedHits.clear();
         transition.transitionTo(target, outRows, inRows);
     }
 
@@ -375,16 +382,60 @@ public final class HabiStationSceneRenderer {
             return true;
         }
         if (transition.canAcceptItemClick() && activeListViewportRect.contains(vx, vy)) {
-            int count = getActiveItemCount(entries);
-            for (int i = 0; i < Math.min(itemHits.size(), count); i++) {
-                if (itemHits.get(i).contains(vx, vy)) {
-                    activeScroll.selectedIndex = i;
-                    triggerActiveItem(mc, entries, i);
-                    return true;
-                }
+            PanelMode active = transition.getActivePanel();
+            if (renderedHitPanel != active) {
+                return false;
             }
+            List<String> liveIdentities = List.of();
+            long liveVersion = 0L;
+            if (active == PanelMode.MULTIPLAYER) {
+                var snap = subData.getServerSnapshot();
+                liveVersion = snap.version();
+                liveIdentities = snap.entries().stream()
+                        .map(s -> HabiStationHitResolver.serverIdentity(s.isLan(), s.address(), s.displayName()))
+                        .toList();
+            } else if (active == PanelMode.SINGLEPLAYER) {
+                var snap = subData.getWorldSnapshot();
+                liveVersion = snap.version();
+                liveIdentities = snap.entries().stream()
+                        .map(w -> HabiStationHitResolver.worldIdentity(w.levelId()))
+                        .toList();
+            }
+            HabiStationHitResolver.ResolvedClick resolved = HabiStationHitResolver.resolveClick(
+                    vx, vy, renderedHits, liveIdentities, liveVersion, entries.size());
+            if (resolved == null) {
+                return false;
+            }
+            activeScroll.selectedIndex = resolved.liveIndex();
+            triggerResolvedTarget(mc, entries, resolved.target());
+            return true;
         }
         return false;
+    }
+
+    private void triggerResolvedTarget(@Nullable Minecraft mc, List<MenuItemData> entries,
+                                       HabiStationHitResolver.Target target) {
+        if (target instanceof HabiStationHitResolver.MainItem main) {
+            if (main.payload() instanceof MenuItemData item) {
+                triggerMainItem(mc, entries, item);
+            } else {
+                triggerActiveItem(mc, entries, main.renderedIndex());
+            }
+            return;
+        }
+        if (target instanceof HabiStationHitResolver.ServerItem serverItem
+                && serverItem.payload() instanceof HabiTitleSubPanelData.ServerEntry server) {
+            triggerServerEntry(mc, server);
+            return;
+        }
+        if (target instanceof HabiStationHitResolver.WorldItem worldItem
+                && worldItem.payload() instanceof HabiTitleSubPanelData.WorldEntry world) {
+            triggerWorldEntry(mc, world);
+            return;
+        }
+        if (target instanceof HabiStationHitResolver.EditFallback edit) {
+            triggerEditFallback(mc, edit.multiplayer() ? PanelMode.MULTIPLAYER : PanelMode.SINGLEPLAYER);
+        }
     }
 
     public void triggerSelected(@Nullable Minecraft mc, List<MenuItemData> entries) {
@@ -400,89 +451,102 @@ public final class HabiStationSceneRenderer {
         PanelMode active = transition.getActivePanel();
         if (active == PanelMode.MAIN) {
             if (idx < 0 || idx >= entries.size()) return;
-            MenuItemData item = entries.get(idx);
-            HabiBootAudioEngine.getInstance().playSelect();
-            if (isMultiplayerEntry(item.text())) {
-                enterSubPanel(mc, PanelMode.MULTIPLAYER, entries.size());
-            } else if (isSingleplayerEntry(item.text())) {
-                enterSubPanel(mc, PanelMode.SINGLEPLAYER, entries.size());
-            } else {
-                item.action().run();
-            }
+            triggerMainItem(mc, entries, entries.get(idx));
             return;
         }
         if (active == PanelMode.MULTIPLAYER) {
             List<HabiTitleSubPanelData.ServerEntry> servers = subData.getServerEntries();
             if (idx >= 0 && idx < servers.size()) {
-                HabiTitleSubPanelData.ServerEntry server = servers.get(idx);
-                HabiBootAudioEngine.getInstance().playSelect();
-                pendingReturnPanel = PanelMode.MULTIPLAYER;
-                if (HabiKineticUiController.isKineticLoadingEnabled()
-                        && mc != null && mc.allowsMultiplayer()
-                        && server.data() != null && server.data().ip != null && !server.data().ip.isBlank()) {
-                    HabiBootSession boot = HabiBootSession.getInstance();
-                    String routeSub = server.isLan()
-                            ? ("LAN EXPRESS // " + server.address())
-                            : ("MULTIPLAYER // " + server.address());
-                    HabiWorldEntrySession.getInstance().beginFromStation(
-                            boot.getStationElapsed(), boot.getPointerX(), boot.getPointerY(),
-                            server.displayName(), routeSub,
-                            () -> {
-                                if (!subData.joinServer(mc, activeTitleScreen, server)) {
-                                    pendingReturnPanel = null;
-                                    HabiWorldEntrySession.getInstance().abort(mc, true);
-                                    HabiBootAudioEngine.getInstance().playBack();
-                                }
-                            },
-                            false
-                    );
-                } else if (!subData.joinServer(mc, activeTitleScreen, server)) {
-                    pendingReturnPanel = null;
-                    HabiBootAudioEngine.getInstance().playBack();
-                }
+                triggerServerEntry(mc, servers.get(idx));
             } else {
-                // Bottom fallback "编辑" button -> open native JoinMultiplayerScreen
-                HabiBootAudioEngine.getInstance().playSelect();
-                pendingReturnPanel = PanelMode.MULTIPLAYER;
-                subData.openNativeMultiplayerEditor(mc, activeTitleScreen);
+                triggerEditFallback(mc, PanelMode.MULTIPLAYER);
             }
             return;
         }
         if (active == PanelMode.SINGLEPLAYER) {
             List<HabiTitleSubPanelData.WorldEntry> worlds = subData.getWorldEntries();
             if (idx >= 0 && idx < worlds.size()) {
-                HabiTitleSubPanelData.WorldEntry world = worlds.get(idx);
-                if (!world.playable()) {
-                    HabiBootAudioEngine.getInstance().playBack();
-                    return;
-                }
-                HabiBootAudioEngine.getInstance().playSelect();
-                pendingReturnPanel = PanelMode.SINGLEPLAYER;
-                if (HabiKineticUiController.isKineticLoadingEnabled()
-                        && mc != null && !world.symlink() && !world.backupRecommended()) {
-                    HabiBootSession boot = HabiBootSession.getInstance();
-                    HabiWorldEntrySession.getInstance().beginFromStation(
-                            boot.getStationElapsed(), boot.getPointerX(), boot.getPointerY(),
-                            world.displayName(), "LOCAL WORLD // " + world.gameModeTag(),
-                            () -> {
-                                if (!subData.joinWorld(mc, activeTitleScreen, world)) {
-                                    pendingReturnPanel = null;
-                                    HabiWorldEntrySession.getInstance().abort(mc, true);
-                                    HabiBootAudioEngine.getInstance().playBack();
-                                }
-                            },
-                            true
-                    );
-                } else if (!subData.joinWorld(mc, activeTitleScreen, world)) {
-                    pendingReturnPanel = null;
-                    HabiBootAudioEngine.getInstance().playBack();
-                }
+                triggerWorldEntry(mc, worlds.get(idx));
             } else {
-                // Bottom fallback "编辑" button -> open native SelectWorldScreen
-                HabiBootAudioEngine.getInstance().playSelect();
-                pendingReturnPanel = PanelMode.SINGLEPLAYER;
-                subData.openNativeSingleplayerEditor(mc, activeTitleScreen);
+                triggerEditFallback(mc, PanelMode.SINGLEPLAYER);
             }
+        }
+    }
+
+    private void triggerMainItem(@Nullable Minecraft mc, List<MenuItemData> entries, MenuItemData item) {
+        HabiBootAudioEngine.getInstance().playSelect();
+        if (isMultiplayerEntry(item.text())) {
+            enterSubPanel(mc, PanelMode.MULTIPLAYER, entries.size());
+        } else if (isSingleplayerEntry(item.text())) {
+            enterSubPanel(mc, PanelMode.SINGLEPLAYER, entries.size());
+        } else {
+            item.action().run();
+        }
+    }
+
+    private void triggerServerEntry(@Nullable Minecraft mc, HabiTitleSubPanelData.ServerEntry server) {
+        HabiBootAudioEngine.getInstance().playSelect();
+        pendingReturnPanel = PanelMode.MULTIPLAYER;
+        if (HabiKineticUiController.isKineticLoadingEnabled()
+                && mc != null && mc.allowsMultiplayer()
+                && server.data() != null && server.data().ip != null && !server.data().ip.isBlank()) {
+            HabiBootSession boot = HabiBootSession.getInstance();
+            String routeSub = server.isLan()
+                    ? ("LAN EXPRESS // " + server.address())
+                    : ("MULTIPLAYER // " + server.address());
+            HabiWorldEntrySession.getInstance().beginFromStation(
+                    boot.getStationElapsed(), boot.getPointerX(), boot.getPointerY(),
+                    server.displayName(), routeSub,
+                    () -> {
+                        if (!subData.joinServer(mc, activeTitleScreen, server)) {
+                            pendingReturnPanel = null;
+                            HabiWorldEntrySession.getInstance().abort(mc, true);
+                            HabiBootAudioEngine.getInstance().playBack();
+                        }
+                    },
+                    false
+            );
+        } else if (!subData.joinServer(mc, activeTitleScreen, server)) {
+            pendingReturnPanel = null;
+            HabiBootAudioEngine.getInstance().playBack();
+        }
+    }
+
+    private void triggerWorldEntry(@Nullable Minecraft mc, HabiTitleSubPanelData.WorldEntry world) {
+        if (!world.playable()) {
+            HabiBootAudioEngine.getInstance().playBack();
+            return;
+        }
+        HabiBootAudioEngine.getInstance().playSelect();
+        pendingReturnPanel = PanelMode.SINGLEPLAYER;
+        if (HabiKineticUiController.isKineticLoadingEnabled()
+                && mc != null && !world.symlink() && !world.backupRecommended()) {
+            HabiBootSession boot = HabiBootSession.getInstance();
+            HabiWorldEntrySession.getInstance().beginFromStation(
+                    boot.getStationElapsed(), boot.getPointerX(), boot.getPointerY(),
+                    world.displayName(), "LOCAL WORLD // " + world.gameModeTag(),
+                    () -> {
+                        if (!subData.joinWorld(mc, activeTitleScreen, world)) {
+                            pendingReturnPanel = null;
+                            HabiWorldEntrySession.getInstance().abort(mc, true);
+                            HabiBootAudioEngine.getInstance().playBack();
+                        }
+                    },
+                    true
+            );
+        } else if (!subData.joinWorld(mc, activeTitleScreen, world)) {
+            pendingReturnPanel = null;
+            HabiBootAudioEngine.getInstance().playBack();
+        }
+    }
+
+    private void triggerEditFallback(@Nullable Minecraft mc, PanelMode mode) {
+        HabiBootAudioEngine.getInstance().playSelect();
+        pendingReturnPanel = mode;
+        if (mode == PanelMode.MULTIPLAYER) {
+            subData.openNativeMultiplayerEditor(mc, activeTitleScreen);
+        } else {
+            subData.openNativeSingleplayerEditor(mc, activeTitleScreen);
         }
     }
 
@@ -582,9 +646,11 @@ public final class HabiStationSceneRenderer {
         transition.step(dt);
         this.lastMainEntryCount = Math.max(1, entries.size());
 
-        // Snapshot sub-panel lists once per frame so hitboxes, rendering, and telemetry stay 100% consistent
-        List<HabiTitleSubPanelData.ServerEntry> servers = subData.getServerEntries();
-        List<HabiTitleSubPanelData.WorldEntry> worlds = subData.getWorldEntries();
+        // Snapshot sub-panel lists & versions atomically once per frame so hitboxes, rendering, and telemetry stay 100% consistent
+        HabiTitleSubPanelData.ServerSnapshot serverSnap = subData.getServerSnapshot();
+        HabiTitleSubPanelData.WorldSnapshot worldSnap = subData.getWorldSnapshot();
+        List<HabiTitleSubPanelData.ServerEntry> servers = serverSnap.entries();
+        List<HabiTitleSubPanelData.WorldEntry> worlds = worldSnap.entries();
         if (subData.consumeAsyncArrivalDirty() && transition.isInSubPanel()) {
             int arriving = transition.getActivePanel() == PanelMode.MULTIPLAYER
                     ? (servers.size() + 2) : (worlds.size() + 2);
@@ -680,21 +746,48 @@ public final class HabiStationSceneRenderer {
         lastMouseVx = mouseVx;
         lastMouseVy = mouseVy;
 
-        // Precompute hit rects & pointer hover selection for the active panel only
-        itemHits.clear();
+        // Precompute bound hit targets & pointer hover selection for the active panel only
+        renderedHits.clear();
+        renderedHitPanel = activePanel;
         PanelScrollState activeScroll = scrollStateFor(activePanel);
         int activeCount = activePanel == PanelMode.MAIN
                 ? entries.size()
                 : (activePanel == PanelMode.MULTIPLAYER ? servers.size() + 1 : worlds.size() + 1);
         double activeRowW = activeScroll.maxScroll > 0.0 ? (panelW - 14.0) : panelW;
         double activeTop = activePanel == PanelMode.MAIN ? listTop : subListTop;
-        double activeEmptyPad = emptyBannerHeightFor(activePanel);
+        double activeEmptyPad = switch (activePanel) {
+            case MAIN -> 0.0;
+            case MULTIPLAYER -> servers.isEmpty() ? EMPTY_BANNER_TOTAL : 0.0;
+            case SINGLEPLAYER -> worlds.isEmpty() ? EMPTY_BANNER_TOTAL : 0.0;
+        };
         for (int i = 0; i < activeCount; i++) {
             double iy = activeTop + activeEmptyPad + i * MENU_STRIDE - activeScroll.scrollOffset;
-            HitRect hit = new HitRect(leftX, iy, activeRowW, MENU_ITEM_H);
-            itemHits.add(hit);
+            HabiStationHitResolver.Bounds bounds = new HabiStationHitResolver.Bounds(leftX, iy, activeRowW, MENU_ITEM_H);
+            HabiStationHitResolver.Target target;
+            if (activePanel == PanelMode.MAIN) {
+                target = new HabiStationHitResolver.MainItem(i, entries.get(i));
+            } else if (activePanel == PanelMode.MULTIPLAYER) {
+                if (i < servers.size()) {
+                    HabiTitleSubPanelData.ServerEntry server = servers.get(i);
+                    target = new HabiStationHitResolver.ServerItem(
+                            i, HabiStationHitResolver.serverIdentity(server.isLan(), server.address(), server.displayName()),
+                            server, serverSnap.version());
+                } else {
+                    target = new HabiStationHitResolver.EditFallback(true, i, serverSnap.version());
+                }
+            } else {
+                if (i < worlds.size()) {
+                    HabiTitleSubPanelData.WorldEntry world = worlds.get(i);
+                    target = new HabiStationHitResolver.WorldItem(
+                            i, HabiStationHitResolver.worldIdentity(world.levelId()),
+                            world, worldSnap.version());
+                } else {
+                    target = new HabiStationHitResolver.EditFallback(false, i, worldSnap.version());
+                }
+            }
+            renderedHits.add(new HabiStationHitResolver.Hit(bounds, target));
             if (interactive && pointerMoved && transition.canAcceptItemClick()
-                    && activeListViewportRect.contains(mouseVx, mouseVy) && hit.contains(mouseVx, mouseVy)) {
+                    && activeListViewportRect.contains(mouseVx, mouseVy) && bounds.contains(mouseVx, mouseVy)) {
                 if (activeScroll.selectedIndex != i) {
                     activeScroll.selectedIndex = i;
                     HabiBootAudioEngine.getInstance().playHover(i);

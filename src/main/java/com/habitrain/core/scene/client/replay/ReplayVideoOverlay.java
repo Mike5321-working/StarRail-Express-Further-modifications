@@ -112,6 +112,19 @@ final class ReplayVideoOverlay {
         return film != null ? film.isRoleRevealedAt(actorId, matchTick) : options.isRoleRevealedAt(actorId, matchTick, 0);
     }
 
+    Component displayRole(ReplayBoardModel.Actor actor, double matchTick) {
+        return actor != null && roleRevealed(actor.p.id(), matchTick) ? actor.role : Component.literal("???");
+    }
+
+    int displayRoleColor(ReplayBoardModel.Actor actor, double matchTick) {
+        return actor != null && roleRevealed(actor.p.id(), matchTick) ? readableRoleColor(actor.color) : TEXT_MUTED;
+    }
+
+    int displayActorHighlightColor(ReplayBoardModel.Actor actor, double matchTick) {
+        if (actor == model.mvp) return BRASS_LIGHT;
+        return actor != null && roleRevealed(actor.p.id(), matchTick) ? actor.color : TEXT_MUTED;
+    }
+
     private static Component tr(String key, Object... args) {
         return Component.translatable("habitrain_core.replay_video." + key, args);
     }
@@ -242,15 +255,16 @@ final class ReplayVideoOverlay {
                 if (u >= -0.05 && u <= 2.65) { highlightActive = true; break; }
             }
             double toastTick = cs != null && cs.splitScreen() ? cs.rightPovTick() : s.replayTick();
+            java.util.function.Predicate<UUID> toastReveal = id -> roleRevealed(id, toastTick);
             if (splitActive || highlightActive) {
                 float bottomBar = currentLetterboxHeight(t, s, cs);
                 float rightStart = splitActive ? Math.max(w * 0.54f, (float) (w * cs.splitLeftRatio()) + 34f) : w * 0.62f;
                 float safeBottom = h - Math.max(bottomBar + (splitActive ? 54f : 22f), 96f);
                 ReplaySkillFallbackHud.renderOnCanvas(c, model, toastTick,
                         rightStart, 0f, Math.max(240f, w - rightStart - 10f), safeBottom,
-                        true, true, true, 2, 0.94f);
+                        true, true, true, 2, 0.94f, toastReveal);
             } else {
-                ReplaySkillFallbackHud.renderOnCanvas(c, model, toastTick, 0f, 0f, w, h, false, 1.0f);
+                ReplaySkillFallbackHud.renderOnCanvas(c, model, toastTick, 0f, 0f, w, h, false, 1.0f, toastReveal);
             }
         }
         switch (s.act()) {
@@ -1007,6 +1021,7 @@ final class ReplayVideoOverlay {
         int shown = Math.min(8, winners.size());
         float spacing = Math.min(130, (w - 200) / shown), x0 = w / 2 - spacing * (shown - 1) / 2;
         c.text(tr("victory.winners"), w / 2, h * 0.6f, 1.6f, argb(BRASS_LIGHT, ta), 0, false);
+        double endTick = model.replay.durationTicks();
         for (int i = 0; i < shown; i++) {
             var actor = winners.get(i);
             double pop = back((k - 0.8 - i * 0.1) / 0.35);
@@ -1014,12 +1029,14 @@ final class ReplayVideoOverlay {
             if (pa <= 0.01) continue;
             float cx = x0 + i * spacing, cy = h * 0.69f + (float) (1 - pop) * 30;
             float size = 52;
-            c.sprite(Tex.GLOW, cx, cy, 120, 120, 0, argb(actor == model.mvp ? BRASS_LIGHT : actor.color, 0.45 * pa), true);
-            c.rect(cx - size / 2 - 3, cy - size / 2 - 3, cx + size / 2 + 3, cy + size / 2 + 3, argb(actor == model.mvp ? BRASS_LIGHT : actor.color, pa));
+            int badgeCol = displayActorHighlightColor(actor, endTick);
+            c.sprite(Tex.GLOW, cx, cy, 120, 120, 0, argb(badgeCol, 0.45 * pa), true);
+            c.rect(cx - size / 2 - 3, cy - size / 2 - 3, cx + size / 2 + 3, cy + size / 2 + 3, argb(badgeCol, pa));
             c.face(actor.p.id(), cx - size / 2, cy - size / 2, size, argb(0xFFFFFFFF, pa));
             if (actor == model.mvp) c.art(Tex.CROWN, cx, cy - size / 2 - 18, 0.24f, (float) Math.sin(t * 2.4) * 0.08f, argb(0xFFFFFFFF, pa), false);
             c.textFit(actor.name, cx, cy + size / 2 + 16, 1.6f, spacing - 10, argb(CHAMPAGNE, pa), 0, true);
-            c.textFit(actor.role, cx, cy + size / 2 + 34, 1.3f, spacing - 10, argb(readableRoleColor(actor.color), pa), 0, true);
+            c.textFit(displayRole(actor, endTick), cx, cy + size / 2 + 34, 1.3f, spacing - 10,
+                    argb(displayRoleColor(actor, endTick), pa), 0, true);
         }
     }
 
@@ -1089,8 +1106,10 @@ final class ReplayVideoOverlay {
                 argb(0xFFFFFFFF, a * Math.min(1, Math.max(0, (k - 0.35) / 0.1))), false);
         double na = ReplayStagePlan.easeOutCubic((k - 0.6) / 0.4) * a;
         c.text(tr("mvp.subtitle"), tx, h * 0.34f, 1.6f, argb(BRASS_LIGHT, na), -1, true);
+        double endTick = model.replay.durationTicks();
         c.textFit(mvp.name, tx, h * 0.40f, 3f, colRight - tx, argb(CHAMPAGNE, na), -1, true);
-        c.textFit(mvp.role, tx, h * 0.46f, 1.8f, colRight - tx, argb(readableRoleColor(mvp.color), na), -1, true);
+        c.textFit(displayRole(mvp, endTick), tx, h * 0.46f, 1.8f, colRight - tx,
+                argb(displayRoleColor(mvp, endTick), na), -1, true);
         c.rect(tx, h * 0.495f, colRight, h * 0.495f + 1.5f, argb(BRASS_DIM, 0.75 * na));
         var p = mvp.p;
         String[] labels = {"mvp.score", "mvp.kills", "mvp.survival", "mvp.items"};
@@ -1195,7 +1214,9 @@ final class ReplayVideoOverlay {
             c.face(actor.p.id(), cols[1] + off, y - fs / 2, fs, argb(actor.p.winner() ? 0xFFFFFFFF : 0xFFAAAAAA, ra));
             c.textFit(actor.name, cols[1] + fs + 10 + off, y, 1.6f, cols[2] - cols[1] - fs - 24, argb(actor.p.winner() ? CHAMPAGNE : TEXT, ra), -1, true);
             if (actor == model.mvp) c.art(Tex.CROWN, cols[1] + fs / 2 + off, y - fs / 2 - 6, 0.12f, 0, argb(0xFFFFFFFF, ra), false);
-            c.textFit(actor.role, cols[2] + off, y, 1.4f, cols[3] - cols[2] - 40, argb(readableRoleColor(actor.color), ra), -1, true);
+            double endTick = model.replay.durationTicks();
+            c.textFit(displayRole(actor, endTick), cols[2] + off, y, 1.4f, cols[3] - cols[2] - 40,
+                    argb(displayRoleColor(actor, endTick), ra), -1, true);
             c.text(ReplayVideoCanvas.font(Component.literal(String.valueOf(actor.p.kills())), ReplayVideoCanvas.BIG), cols[3] + off, y, 2.4f, argb(RUBY, ra), 0, false);
             c.text(ReplayVideoCanvas.font(Component.literal(String.valueOf(actor.p.score())), ReplayVideoCanvas.BIG), cols[4] + off, y, 2.4f, argb(BRASS_LIGHT, ra), 0, false);
             c.text(ReplayVideoCanvas.font(Component.literal(ReplayStagePlan.clock(actor.p.survivalSeconds() * 20.0)), ReplayVideoCanvas.UI),

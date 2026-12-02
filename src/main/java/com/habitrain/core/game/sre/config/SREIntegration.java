@@ -62,83 +62,153 @@ public final class SREIntegration {
         }
     }
 
+    /** Result of a server map scan; pruning must only run when {@code authoritative} is true. */
+    public record MapDiscoveryResult(
+            boolean authoritative,
+            Map<String, DiscoveredMapInfo> maps,
+            String error
+    ) {
+        public static MapDiscoveryResult authoritative(Map<String, DiscoveredMapInfo> maps) {
+            return new MapDiscoveryResult(true,
+                    Collections.unmodifiableMap(new LinkedHashMap<>(maps == null ? Map.of() : maps)), "");
+        }
+
+        public static MapDiscoveryResult failed(Map<String, DiscoveredMapInfo> partialMaps, String error) {
+            return new MapDiscoveryResult(false,
+                    Collections.unmodifiableMap(new LinkedHashMap<>(partialMaps == null ? Map.of() : partialMaps)),
+                    error == null ? "" : error);
+        }
+    }
+
     /**
      * Discover all maps from both ServerMapConfig (train_vote_maps.json) and MapManager
      * (train_maps/ instance files), filtering reserved IDs.
      */
     public static Map<String, DiscoveredMapInfo> discoverServerMaps(ServerLevel level) {
-        if (level == null) {
-            return discoverClientFallbackMaps();
-        }
-        return discoverServerMaps(level.getServer(), level);
+        return discoverServerMapsResult(level).maps();
     }
 
     public static Map<String, DiscoveredMapInfo> discoverServerMaps(MinecraftServer server) {
-        if (server == null) {
-            return discoverClientFallbackMaps();
-        }
-        ServerLevel overworld = server.overworld();
-        return discoverServerMaps(server, overworld);
+        return discoverServerMapsResult(server).maps();
     }
 
-    private static Map<String, DiscoveredMapInfo> discoverServerMaps(MinecraftServer server, ServerLevel level) {
+    public static MapDiscoveryResult discoverServerMapsResult(ServerLevel level) {
+        if (level == null) {
+            return MapDiscoveryResult.failed(discoverClientFallbackMaps(), "ServerLevel is null");
+        }
+        return discoverServerMapsResult(level.getServer(), level);
+    }
+
+    public static MapDiscoveryResult discoverServerMapsResult(MinecraftServer server) {
+        if (server == null) {
+            return MapDiscoveryResult.failed(discoverClientFallbackMaps(), "MinecraftServer is null");
+        }
+        ServerLevel overworld = server.overworld();
+        return discoverServerMapsResult(server, overworld);
+    }
+
+    private static MapDiscoveryResult discoverServerMapsResult(MinecraftServer server, ServerLevel level) {
+        if (server == null && level == null) {
+            return MapDiscoveryResult.failed(discoverClientFallbackMaps(), "No server or level context");
+        }
+        if (level != null) {
+            return discoverFromDiskSnapshot(
+                    () -> MapManager.getAvailableMaps(level, true),
+                    () -> server != null ? ServerMapConfig.getInstance(server) : null,
+                    mapId -> MapManager.getVoteMapName(level, mapId));
+        }
+        // Fallback for headless / test environments where level is null but server exists
         Map<String, DiscoveredMapInfo> result = new LinkedHashMap<>();
         try {
-            // Layer 1: Actual available maps on disk from MapManager (<world>/train_maps/ directory)
-            List<String> available = level != null ? MapManager.getAvailableMaps(level, true) : null;
-            ServerMapConfig serverMapConfig = server != null ? ServerMapConfig.getInstance(server) : null;
-
-            if (available != null) {
-                // When level is available, train_maps/ on disk is the authoritative source of truth.
-                for (String mapId : available) {
-                    if (mapId == null || mapId.isBlank() || isReservedMapId(mapId)) continue;
-
-                    MapConfig.MapEntry entry = serverMapConfig != null ? serverMapConfig.getMapById(mapId) : null;
-                    if (entry != null) {
-                        int minCount = entry.minCount > 0 ? entry.minCount : 0;
-                        int maxCount = entry.maxCount > 0 ? entry.maxCount : 0;
-                        String dn = entry.displayName != null ? entry.displayName : "";
-                        String desc = entry.description != null ? entry.description : "";
-                        String col = entry.color != null ? entry.color : "";
-                        List<String> gms = entry.gameModes != null ? List.copyOf(entry.gameModes) : List.of();
-
-                        result.put(mapId, new DiscoveredMapInfo(
-                                mapId, dn, minCount, maxCount, entry.canSelect, desc, col, gms
-                        ));
-                    } else {
-                        String dn = MapManager.getVoteMapName(level, mapId);
-                        if (dn == null || dn.equals(mapId)) dn = "";
-                        result.put(mapId, new DiscoveredMapInfo(
-                                mapId, dn, 0, 0, true, "", "", List.of()
-                        ));
-                    }
-                }
-            } else if (serverMapConfig != null && serverMapConfig.getMaps() != null) {
-                // Fallback for headless / test environments where level is null but server exists
-                for (MapConfig.MapEntry entry : serverMapConfig.getMaps()) {
-                    if (entry == null || entry.id == null || entry.id.isBlank()) continue;
-                    if (isReservedMapId(entry.id)) continue;
-
-                    int minCount = entry.minCount > 0 ? entry.minCount : 0;
-                    int maxCount = entry.maxCount > 0 ? entry.maxCount : 0;
-                    String dn = entry.displayName != null ? entry.displayName : "";
-                    String desc = entry.description != null ? entry.description : "";
-                    String col = entry.color != null ? entry.color : "";
-                    List<String> gms = entry.gameModes != null ? List.copyOf(entry.gameModes) : List.of();
-
-                    result.put(entry.id, new DiscoveredMapInfo(
-                            entry.id, dn, minCount, maxCount, entry.canSelect, desc, col, gms
-                    ));
-                }
+            ServerMapConfig serverMapConfig = ServerMapConfig.getInstance(server);
+            if (serverMapConfig == null || serverMapConfig.getMaps() == null) {
+                return MapDiscoveryResult.failed(Map.of(), "ServerMapConfig unavailable");
             }
+            for (MapConfig.MapEntry entry : serverMapConfig.getMaps()) {
+                if (entry == null || entry.id == null || entry.id.isBlank()) continue;
+                if (isReservedMapId(entry.id)) continue;
+                result.put(entry.id, safeInfoFromEntry(entry.id, entry));
+            }
+            return MapDiscoveryResult.authoritative(result);
         } catch (Throwable t) {
-            LOGGER.debug("discoverServerMaps encounter error, falling back to client discovery", t);
+            LOGGER.warn("discoverServerMapsResult failed while reading ServerMapConfig", t);
+            return MapDiscoveryResult.failed(result, String.valueOf(t));
+        }
+    }
+
+    /** Testable scan pipeline: scan failure marks non-authoritative; per-map metadata error keeps mapId. */
+    public static MapDiscoveryResult discoverFromDiskSnapshot(
+            java.util.function.Supplier<List<String>> availableSupplier,
+            java.util.function.Supplier<ServerMapConfig> mapConfigSupplier,
+            java.util.function.Function<String, String> voteNameLookup) {
+        Map<String, DiscoveredMapInfo> result = new LinkedHashMap<>();
+        List<String> available;
+        try {
+            available = availableSupplier.get();
+        } catch (Throwable t) {
+            LOGGER.warn("Map directory discovery failed; preserving existing persisted map config", t);
+            return MapDiscoveryResult.failed(result, String.valueOf(t));
+        }
+        if (available == null) {
+            return MapDiscoveryResult.failed(result, "Map directory scan returned null");
         }
 
-        if (result.isEmpty() && server == null && level == null) {
-            return discoverClientFallbackMaps();
+        ServerMapConfig serverMapConfig = null;
+        try {
+            serverMapConfig = mapConfigSupplier.get();
+        } catch (Throwable t) {
+            LOGGER.warn("ServerMapConfig unavailable during map discovery; keeping map IDs with fallback metadata", t);
         }
-        return Collections.unmodifiableMap(result);
+
+        for (String rawMapId : available) {
+            if (rawMapId == null || rawMapId.isBlank()) continue;
+            String mapId = rawMapId.replace('\\', '/').trim();
+            if (isReservedMapId(mapId) || !com.habitrain.core.config.ConfigValidation.isValidRelativeMapId(mapId)) continue;
+            final ServerMapConfig cfg = serverMapConfig;
+            DiscoveredMapInfo info = buildSingleMapInfoSafely(mapId, () -> {
+                MapConfig.MapEntry entry = cfg != null ? cfg.getMapById(mapId) : null;
+                if (entry != null) {
+                    return safeInfoFromEntry(mapId, entry);
+                }
+                String dn = voteNameLookup != null ? voteNameLookup.apply(mapId) : null;
+                if (dn == null || dn.equals(mapId)) dn = "";
+                return new DiscoveredMapInfo(mapId, dn, 0, 0, true, "", "", List.of());
+            });
+            result.put(mapId, info);
+        }
+        return MapDiscoveryResult.authoritative(result);
+    }
+
+    private static DiscoveredMapInfo buildSingleMapInfoSafely(
+            String mapId, java.util.function.Supplier<DiscoveredMapInfo> supplier) {
+        try {
+            DiscoveredMapInfo info = supplier.get();
+            if (info != null) return info;
+        } catch (Throwable t) {
+            LOGGER.warn("Metadata validation failed for discovered map '{}'; preserving map ID with defaults", mapId, t);
+        }
+        return new DiscoveredMapInfo(mapId, "", 0, 0, true, "", "", List.of());
+    }
+
+    static DiscoveredMapInfo safeInfoFromEntry(String mapId, MapConfig.MapEntry entry) {
+        int minCount = entry.minCount > 0 ? entry.minCount : 0;
+        int maxCount = entry.maxCount > 0 ? entry.maxCount : 0;
+        String dn = entry.displayName != null ? entry.displayName : "";
+        String desc = entry.description != null ? entry.description : "";
+        String col = entry.color != null ? entry.color : "";
+        List<String> gms = sanitizeGameModes(entry.gameModes);
+        return new DiscoveredMapInfo(mapId, dn, minCount, maxCount, entry.canSelect, desc, col, gms);
+    }
+
+    static List<String> sanitizeGameModes(List<String> raw) {
+        if (raw == null || raw.isEmpty()) return List.of();
+        List<String> cleaned = new ArrayList<>(raw.size());
+        for (String gm : raw) {
+            if (gm != null && !gm.isBlank()) {
+                cleaned.add(gm);
+            }
+        }
+        return List.copyOf(cleaned);
     }
 
     /**
@@ -154,15 +224,7 @@ public final class SREIntegration {
                 for (MapConfig.MapEntry entry : clientConfig.getMaps()) {
                     if (entry == null || entry.id == null || entry.id.isBlank()) continue;
                     if (isReservedMapId(entry.id)) continue;
-                    int minCount = entry.minCount > 0 ? entry.minCount : 0;
-                    int maxCount = entry.maxCount > 0 ? entry.maxCount : 0;
-                    String dn = entry.displayName != null ? entry.displayName : "";
-                    String desc = entry.description != null ? entry.description : "";
-                    String col = entry.color != null ? entry.color : "";
-                    List<String> gms = entry.gameModes != null ? List.copyOf(entry.gameModes) : List.of();
-                    result.put(entry.id, new DiscoveredMapInfo(
-                            entry.id, dn, minCount, maxCount, entry.canSelect, desc, col, gms
-                    ));
+                    result.put(entry.id, safeInfoFromEntry(entry.id, entry));
                 }
             }
 

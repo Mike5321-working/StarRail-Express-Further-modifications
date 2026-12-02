@@ -100,6 +100,7 @@ public final class SceneDeltaStore {
     private volatile SceneAssetStore.StorageLocation boundLocation;
     private long indexRevision;
     private final Map<String, DeltaInfo> index = new ConcurrentHashMap<>();
+    private volatile java.util.Set<String> backupReferencedHashes = java.util.Set.of();
 
     private SceneDeltaStore() {}
 
@@ -131,12 +132,52 @@ public final class SceneDeltaStore {
     }
 
     private void loadIndex(File dir) {
+        backupReferencedHashes = java.util.Set.of();
+        if (dir == null || !dir.isDirectory()) return;
+        File[] orphans = dir.listFiles(f -> f.isFile()
+                && (f.getName().startsWith(".delta-promote-") || f.getName().startsWith(".scene-index-"))
+                && f.getName().endsWith(".tmp"));
+        if (orphans != null) {
+            for (File f : orphans) {
+                try { Files.deleteIfExists(f.toPath()); } catch (IOException ignored) {}
+            }
+        }
         File indexFile = new File(dir, INDEX_FILE_NAME);
-        AtomicJsonFiles.JsonLoad<JsonObject> load = AtomicJsonFiles.readJson(indexFile.toPath(), JsonObject.class, GSON);
+        File backupFile = new File(dir, INDEX_FILE_NAME + ".bak");
+        if (!indexFile.exists() && !backupFile.exists()) return;
+        AtomicJsonFiles.JsonLoad<JsonObject> load = AtomicJsonFiles.readJsonValidated(
+                indexFile.toPath(), JsonObject.class, GSON,
+                root -> {
+                    if (parseDeltaEntries(dir, root) == null) {
+                        throw new IllegalArgumentException("Scene delta index validation failed");
+                    }
+                });
         JsonObject root = load.value();
-        if (root == null) return;
+        if (root != null) {
+            Map<String, DeltaInfo> parsed = parseDeltaEntries(dir, root);
+            if (parsed != null) {
+                for (Map.Entry<String, DeltaInfo> e : parsed.entrySet()) {
+                    DeltaInfo info = e.getValue();
+                    SceneAssetDescriptor currentAsset = SceneAssetStore.getInstance().getDescriptor(e.getKey());
+                    boolean matchesLive = currentAsset == null || !currentAsset.isValid()
+                            || info.matchesTarget(currentAsset.sha256());
+                    if (matchesLive) {
+                        index.put(e.getKey(), info);
+                    }
+                }
+            }
+        }
+        backupReferencedHashes = readDeltaHashesFromFile(backupFile);
+        if (!index.isEmpty()) {
+            LOGGER.info("已加载场景增量补丁索引: {} 条", index.size());
+        }
+    }
+
+    private static Map<String, DeltaInfo> parseDeltaEntries(File dir, JsonObject root) {
+        if (root == null) return null;
+        Map<String, DeltaInfo> parsed = new LinkedHashMap<>();
         for (String mapKey : root.keySet()) {
-            if (!root.get(mapKey).isJsonObject()) continue;
+            if (!root.get(mapKey).isJsonObject()) return null;
             JsonObject entry = root.getAsJsonObject(mapKey);
             String base = entry.has("baseSha256") && entry.get("baseSha256").isJsonPrimitive()
                     ? entry.get("baseSha256").getAsString() : "";
@@ -149,22 +190,49 @@ public final class SceneDeltaStore {
             long created = entry.has("createdAt") && entry.get("createdAt").isJsonPrimitive()
                     ? entry.get("createdAt").getAsLong() : 0L;
             DeltaInfo info = new DeltaInfo(base, target, patch, bytes, created);
-            SceneAssetDescriptor currentAsset = SceneAssetStore.getInstance().getDescriptor(mapKey);
-            boolean matchesLive = currentAsset == null || !currentAsset.isValid()
-                    || info.matchesTarget(currentAsset.sha256());
-            File pFile = patchFile(info.patchSha256());
-            if (info.isValid() && matchesLive && pFile != null && pFile.isFile()) {
-                index.put(mapKey, info);
+            if (!info.isValid()) return null;
+            File pFile = new File(dir, info.patchSha256() + PATCH_SUFFIX);
+            if (!pFile.isFile() || pFile.length() != info.patchBytes()) return null;
+            parsed.put(mapKey, info);
+        }
+        return parsed;
+    }
+
+    private static java.util.Set<String> readDeltaHashesFromFile(File file) {
+        if (file == null || !file.isFile()) return java.util.Set.of();
+        try {
+            JsonObject root = GSON.fromJson(Files.readString(file.toPath()), JsonObject.class);
+            if (root == null) return java.util.Set.of();
+            java.util.Set<String> hashes = new java.util.HashSet<>();
+            for (String mapKey : root.keySet()) {
+                if (!root.get(mapKey).isJsonObject()) continue;
+                JsonObject entry = root.getAsJsonObject(mapKey);
+                if (entry.has("patchSha256") && entry.get("patchSha256").isJsonPrimitive()) {
+                    String h = normalize(entry.get("patchSha256").getAsString());
+                    if (h.matches(HASH_PATTERN)) hashes.add(h);
+                }
             }
+            return hashes.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(hashes);
+        } catch (Exception ignored) {
+            return java.util.Set.of();
         }
-        if (!index.isEmpty()) {
-            LOGGER.info("已加载场景增量补丁索引: {} 条", index.size());
+    }
+
+    private static java.util.Set<String> collectDeltaHashes(java.util.Collection<DeltaInfo> values) {
+        if (values == null || values.isEmpty()) return java.util.Set.of();
+        java.util.Set<String> hashes = new java.util.HashSet<>();
+        for (DeltaInfo info : values) {
+            if (info != null && info.isValid()) hashes.add(info.patchSha256());
         }
+        return hashes.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(hashes);
     }
 
     private synchronized boolean saveIndex() {
         File dir = deltaDir();
         if (dir == null) return false;
+        File indexFile = new File(dir, INDEX_FILE_NAME);
+        java.util.Set<String> previousBackup = this.backupReferencedHashes;
+        java.util.Set<String> nextBackup = readDeltaHashesFromFile(indexFile);
         JsonObject root = new JsonObject();
         for (Map.Entry<String, DeltaInfo> e : index.entrySet()) {
             JsonObject entry = new JsonObject();
@@ -177,7 +245,16 @@ public final class SceneDeltaStore {
             entry.addProperty("createdAt", e.getValue().createdAt());
             root.add(e.getKey(), entry);
         }
-        return AtomicJsonFiles.writeJson(new File(dir, INDEX_FILE_NAME).toPath(), root, GSON, true, true);
+        boolean ok = AtomicJsonFiles.writeJson(indexFile.toPath(), root, GSON, true, true);
+        if (ok) {
+            this.backupReferencedHashes = nextBackup;
+            for (String stale : previousBackup) {
+                if (!nextBackup.contains(stale)) {
+                    deletePatchFileIfUnreferenced(stale);
+                }
+            }
+        }
+        return ok;
     }
 
     /** 某个 mapKey 当前可用的补丁；没有（或文件已不在）时返回 null。 */
@@ -211,12 +288,32 @@ public final class SceneDeltaStore {
         final String mapKey, targetSha;
         final DeltaInfo info, previous;
         final ScenePreparedIndex preparedIndex;
+        final Path livePatchPath;
+        Path stagedPatchTemp;
+        java.util.Set<String> retiredBackupHashes = java.util.Set.of();
+
         PreparedPublication(SceneAssetStore.StorageLocation owner, long revision, String mapKey, String targetSha,
-                            DeltaInfo info, DeltaInfo previous, ScenePreparedIndex preparedIndex) {
+                            DeltaInfo info, DeltaInfo previous, ScenePreparedIndex preparedIndex,
+                            Path livePatchPath, Path stagedPatchTemp) {
             this.owner = owner; this.revision = revision; this.mapKey = mapKey;
-            this.targetSha = targetSha; this.info = info; this.previous = previous; this.preparedIndex = preparedIndex;
+            this.targetSha = targetSha; this.info = info; this.previous = previous;
+            this.preparedIndex = preparedIndex; this.livePatchPath = livePatchPath;
+            this.stagedPatchTemp = stagedPatchTemp;
         }
-        @Override public void close() throws IOException { preparedIndex.close(); }
+
+        @Override public void close() throws IOException {
+            IOException first = null;
+            if (stagedPatchTemp != null) {
+                try { Files.deleteIfExists(stagedPatchTemp); }
+                catch (IOException e) { first = e; }
+            }
+            try { preparedIndex.close(); }
+            catch (IOException e) {
+                if (first == null) first = e;
+                else first.addSuppressed(e);
+            }
+            if (first != null) throw first;
+        }
     }
 
     PreparedPublication preparePublication(SceneAssetStore.StorageLocation owner, String mapKey,
@@ -231,9 +328,11 @@ public final class SceneDeltaStore {
             revision = indexRevision;
             before = new LinkedHashMap<>(index);
         }
+        Path stagedPatchTemp = null;
         try {
             Files.createDirectories(dir.toPath());
             DeltaInfo resolved = null;
+            Path livePatchPath = null;
             if (info != null) {
                 if (!info.isValid() || targetSha != null && !info.matchesTarget(targetSha) || stagedPatch == null) return null;
                 byte[] bytes = Files.readAllBytes(stagedPatch.toPath());
@@ -244,22 +343,28 @@ public final class SceneDeltaStore {
                 if (!patch.baseSha256().equalsIgnoreCase(info.baseSha256())
                         || !patch.targetSha256().equalsIgnoreCase(targetHash)) return null;
                 resolved = new DeltaInfo(info.baseSha256(), targetSha == null ? info.targetSha256() : targetSha, info.patchSha256(), info.patchBytes(), info.createdAt());
-                Path target = dir.toPath().resolve(resolved.patchSha256() + PATCH_SUFFIX);
-                Path temp = Files.createTempFile(dir.toPath(), ".delta-promote-", ".tmp");
-                try {
-                    Files.write(temp, bytes);
-                    try (var channel = java.nio.channels.FileChannel.open(temp, java.nio.file.StandardOpenOption.WRITE)) {
+                livePatchPath = dir.toPath().resolve(resolved.patchSha256() + PATCH_SUFFIX);
+                if (!Files.isRegularFile(livePatchPath)) {
+                    // Keep bytes in an isolated temp file until commitPublication succeeds.
+                    stagedPatchTemp = Files.createTempFile(dir.toPath(), ".delta-promote-", ".tmp");
+                    Files.write(stagedPatchTemp, bytes);
+                    try (var channel = java.nio.channels.FileChannel.open(stagedPatchTemp, java.nio.file.StandardOpenOption.WRITE)) {
                         channel.force(true);
                     }
-                    ScenePreparedIndex.move(temp, target);
-                } finally { Files.deleteIfExists(temp); }
+                } else if (!SceneAssetCodec.calculateSha256(Files.readAllBytes(livePatchPath)).equalsIgnoreCase(resolved.patchSha256())) {
+                    return null;
+                }
             }
             Map<String, DeltaInfo> after = new LinkedHashMap<>(before);
             if (resolved == null) after.remove(mapKey); else after.put(mapKey, resolved);
             ScenePreparedIndex prepared = ScenePreparedIndex.prepare(dir.toPath().resolve(INDEX_FILE_NAME),
                     deltaJson(before), deltaJson(after), GSON);
-            return new PreparedPublication(owner, revision, mapKey, targetSha, resolved, before.get(mapKey), prepared);
+            return new PreparedPublication(owner, revision, mapKey, targetSha, resolved, before.get(mapKey),
+                    prepared, livePatchPath, stagedPatchTemp);
         } catch (Exception failure) {
+            if (stagedPatchTemp != null) {
+                try { Files.deleteIfExists(stagedPatchTemp); } catch (IOException ignored) {}
+            }
             LOGGER.warn("准备场景增量补丁失败，将使用全量下载: mapKey=" + mapKey, failure);
             return null;
         }
@@ -285,24 +390,42 @@ public final class SceneDeltaStore {
         SceneAssetDescriptor live = SceneAssetStore.getInstance().getDescriptor(prepared.mapKey);
         if (prepared.targetSha != null && (live == null || !live.sha256().equalsIgnoreCase(prepared.targetSha))) return false;
         if (prepared.targetSha == null && live != null && prepared.info != null && !prepared.info.matchesTarget(live.sha256())) return false;
+        boolean movedPatch = false;
         try {
+            if (prepared.stagedPatchTemp != null && prepared.livePatchPath != null) {
+                if (!Files.isRegularFile(prepared.livePatchPath)) {
+                    ScenePreparedIndex.move(prepared.stagedPatchTemp, prepared.livePatchPath);
+                    movedPatch = true;
+                } else {
+                    Files.deleteIfExists(prepared.stagedPatchTemp);
+                }
+                prepared.stagedPatchTemp = null;
+            }
             prepared.preparedIndex.commit();
+            java.util.Set<String> oldBackup = this.backupReferencedHashes;
+            this.backupReferencedHashes = collectDeltaHashes(index.values());
+            prepared.retiredBackupHashes = oldBackup;
             if (prepared.info == null) index.remove(prepared.mapKey); else index.put(prepared.mapKey, prepared.info);
             indexRevision++;
             return true;
         } catch (IOException failure) {
+            if (movedPatch && prepared.info != null) {
+                deletePatchFileIfUnreferenced(prepared.info.patchSha256());
+            }
             LOGGER.warn("提交场景补丁索引失败，将使用全量下载", failure);
             return false;
         }
     }
 
     synchronized void finishPublication(PreparedPublication prepared) {
-        if (prepared == null || prepared.previous == null || boundLocation != prepared.owner
+        if (prepared == null || boundLocation != prepared.owner
                 || !SceneAssetStore.getInstance().isCurrent(prepared.owner)) return;
-        String previousSha = prepared.previous.patchSha256();
-        if (index.values().stream().anyMatch(info -> previousSha.equalsIgnoreCase(info.patchSha256()))) return;
-        try { Files.deleteIfExists(prepared.owner.storage().toPath().resolve(DIR_NAME).resolve(previousSha + PATCH_SUFFIX)); }
-        catch (IOException failure) { LOGGER.warn("清理旧场景补丁失败", failure); }
+        if (prepared.previous != null) {
+            deletePatchFileIfUnreferenced(prepared.previous.patchSha256());
+        }
+        for (String retiredBackupHash : prepared.retiredBackupHashes) {
+            deletePatchFileIfUnreferenced(retiredBackupHash);
+        }
     }
 
     public boolean publish(String mapKey, DeltaInfo info, File stagedPatch) {
@@ -380,14 +503,16 @@ public final class SceneDeltaStore {
         }
     }
 
-    private void deletePatchFileIfUnreferenced(String patchSha256) {
+    private synchronized void deletePatchFileIfUnreferenced(String patchSha256) {
         if (patchSha256 == null) return;
+        String norm = normalize(patchSha256);
+        if (backupReferencedHashes.contains(norm)) return;
         for (DeltaInfo info : index.values()) {
-            if (info != null && info.patchSha256().equalsIgnoreCase(patchSha256)) {
+            if (info != null && info.patchSha256().equalsIgnoreCase(norm)) {
                 return;
             }
         }
-        File file = patchFile(patchSha256);
+        File file = patchFile(norm);
         if (file == null || !file.isFile()) return;
         try {
             Files.deleteIfExists(file.toPath());

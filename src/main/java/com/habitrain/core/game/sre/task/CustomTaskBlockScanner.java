@@ -59,13 +59,29 @@ public final class CustomTaskBlockScanner {
     public static void beginMapLoad(ServerLevel level) {
         if (level == null) return;
         Session session = session(level.getServer());
-        if (session != null) session.invalidate();
+        if (session != null) session.invalidateDimension(level.dimension());
+    }
+
+    /**
+     * Called when {@code MapManager.loadMap} returns. Only successful map switches invalidate the
+     * target dimension's custom task block index; failed loads preserve the active snapshot as long
+     * as its world area still matches, and never touch other dimensions.
+     */
+    public static void onMapLoadFinished(ServerLevel level, boolean succeeded) {
+        if (level == null) return;
+        Session session = session(level.getServer());
+        if (session == null) return;
+        if (succeeded) {
+            session.invalidateDimension(level.dimension());
+        } else {
+            session.verifyDimensionAfterFailedLoad(level.dimension());
+        }
     }
 
     public static void cancelPending(ServerLevel level) {
         if (level == null) return;
         Session session = session(level.getServer());
-        if (session != null && session.scan != null && session.context.level == level) session.invalidate();
+        if (session != null) session.cancelPending(level.dimension());
     }
 
     public static void ensureCurrent(ServerLevel level, AreasWorldComponent areas) {
@@ -80,25 +96,29 @@ public final class CustomTaskBlockScanner {
         if (level == null) return;
         Session session = session(level.getServer());
         if (session == null) return;
-        if (force) session.invalidate();
+        DimensionSlot slot = session.slotFor(level.dimension());
+        if (force) slot.invalidate();
         BoundingBox bounds = resolveScanBox(areas);
         if (bounds == null) {
-            session.clear(true);
+            slot.clear(true);
             return;
         }
-        if (session.context != null && session.context.level == level && matchesArea(session.context.key, areas.mapName, bounds)
-                && (session.scan != null || session.snapshot != null)) return;
-        session.clear(true);
-        var key = createKey(level, areas, bounds, ++session.revision);
-        session.context = new Context(level, key);
-        session.scan = new Scan(session.context, session.allowDisk);
+        if (slot.context != null && slot.context.level == level && matchesArea(slot.context.key, areas.mapName, bounds)
+                && (slot.scan != null || slot.snapshot != null)) return;
+        slot.clear(true);
+        var key = createKey(level, areas, bounds, ++slot.revision);
+        slot.context = new Context(level, key);
+        slot.scan = new Scan(slot.context, slot.allowDisk);
     }
 
     public static Map<BlockPos, Set<Integer>> snapshotFor(ServerLevel level) {
+        if (level == null) return Map.of();
         Session session = session(level.getServer());
-        if (session == null || session.context == null || session.snapshot == null
-                || session.context.level != level || !session.context.matches()) return Map.of();
-        return session.snapshot;
+        if (session == null) return Map.of();
+        DimensionSlot slot = session.dimensions.get(level.dimension());
+        if (slot == null || slot.context == null || slot.snapshot == null
+                || slot.context.level != level || !slot.context.matches()) return Map.of();
+        return slot.snapshot;
     }
 
     private static Session session(MinecraftServer server) {
@@ -106,15 +126,39 @@ public final class CustomTaskBlockScanner {
         return session != null && session.server == server ? session : null;
     }
 
-    private static final class Session {
-        final MinecraftServer server;
+    /** Pure per-dimension invalidation coordinator shared by runtime logic and regression tests. */
+    static final class MapLoadSnapshotPolicy<K> {
+        private final Map<K, Map<BlockPos, Set<Integer>>> snapshots = new LinkedHashMap<>();
+
+        void putSnapshot(K dimension, Map<BlockPos, Set<Integer>> snapshot) {
+            snapshots.put(dimension, snapshot);
+        }
+
+        Map<BlockPos, Set<Integer>> snapshot(K dimension) {
+            return snapshots.getOrDefault(dimension, Map.of());
+        }
+
+        /** Returns true iff {@code dimension}'s existing snapshot was cleared and needs an empty broadcast. */
+        boolean onLoadFinished(K dimension, boolean succeeded, boolean currentAreaStillMatches) {
+            Map<BlockPos, Set<Integer>> existing = snapshots.get(dimension);
+            if (existing == null || existing.isEmpty()) {
+                if (succeeded || !currentAreaStillMatches) snapshots.remove(dimension);
+                return false;
+            }
+            if (!succeeded && currentAreaStillMatches) {
+                return false;
+            }
+            snapshots.remove(dimension);
+            return true;
+        }
+    }
+
+    private static final class DimensionSlot {
         Context context;
         Scan scan;
         Map<BlockPos, Set<Integer>> snapshot;
         long revision;
         boolean allowDisk = true;
-
-        Session(MinecraftServer server) { this.server = server; }
 
         void invalidate() {
             allowDisk = false;
@@ -128,32 +172,72 @@ public final class CustomTaskBlockScanner {
             snapshot = null;
             if (scan != null) scan.cancel();
             scan = null;
-            if (broadcast && hadSnapshot) CustomTaskBlockPayload.broadcastToLevel(previous.level);
+            if (broadcast && hadSnapshot && previous != null) CustomTaskBlockPayload.broadcastToLevel(previous.level);
+        }
+    }
+
+    private static final class Session {
+        final MinecraftServer server;
+        final Map<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, DimensionSlot> dimensions = new LinkedHashMap<>();
+
+        Session(MinecraftServer server) { this.server = server; }
+
+        DimensionSlot slotFor(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dim) {
+            return dimensions.computeIfAbsent(dim, ignored -> new DimensionSlot());
+        }
+
+        void invalidateDimension(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dim) {
+            DimensionSlot slot = dimensions.get(dim);
+            if (slot != null) slot.invalidate();
+            else slotFor(dim).allowDisk = false;
+        }
+
+        void verifyDimensionAfterFailedLoad(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dim) {
+            DimensionSlot slot = dimensions.get(dim);
+            if (slot == null || slot.context == null) return;
+            if (!slot.context.matches()) {
+                slot.clear(true);
+            }
+        }
+
+        void cancelPending(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dim) {
+            DimensionSlot slot = dimensions.get(dim);
+            if (slot != null && slot.scan != null) slot.invalidate();
+        }
+
+        void clear(boolean broadcast) {
+            for (DimensionSlot slot : dimensions.values()) {
+                slot.clear(broadcast);
+            }
+            dimensions.clear();
         }
 
         void tick() {
-            if (context == null) return;
-            if (scan == null && server.getTickCount() % 10 != 0) return;
-            if (!context.matches()) {
-                clear(true);
-                return;
-            }
-            if (scan == null) return;
-            try {
-                long startedStep = System.nanoTime();
-                var result = scan.step();
-                scan.longestStep = Math.max(scan.longestStep, System.nanoTime() - startedStep);
-                if (result == null) return;
-                snapshot = result;
-                LOGGER.info("Custom task scan completed: map={}, revision={}, source={}, sections={}, entries={}, elapsedMs={}, longestStepUs={}",
-                        context.key.mapName(), context.key.mapRevision(), scan.finished == null ? "disk" : "world",
-                        scan.sections, snapshot.size(), (System.nanoTime() - scan.startedAt) / 1_000_000, scan.longestStep / 1_000);
-                if (scan.finished != null) scan.persist(result);
-                scan = null;
-                CustomTaskBlockPayload.broadcastToLevel(context.level);
-            } catch (Exception failure) {
-                LOGGER.warn("Custom task scan aborted for {}", context.key.mapName(), failure);
-                clear(true);
+            if (dimensions.isEmpty()) return;
+            for (DimensionSlot slot : new ArrayList<>(dimensions.values())) {
+                if (slot.context == null) continue;
+                if (slot.scan == null && server.getTickCount() % 10 != 0) continue;
+                if (!slot.context.matches()) {
+                    slot.clear(true);
+                    continue;
+                }
+                if (slot.scan == null) continue;
+                try {
+                    long startedStep = System.nanoTime();
+                    var result = slot.scan.step();
+                    slot.scan.longestStep = Math.max(slot.scan.longestStep, System.nanoTime() - startedStep);
+                    if (result == null) continue;
+                    slot.snapshot = result;
+                    LOGGER.info("Custom task scan completed: map={}, revision={}, source={}, sections={}, entries={}, elapsedMs={}, longestStepUs={}",
+                            slot.context.key.mapName(), slot.context.key.mapRevision(), slot.scan.finished == null ? "disk" : "world",
+                            slot.scan.sections, slot.snapshot.size(), (System.nanoTime() - slot.scan.startedAt) / 1_000_000, slot.scan.longestStep / 1_000);
+                    if (slot.scan.finished != null) slot.scan.persist(result);
+                    slot.scan = null;
+                    CustomTaskBlockPayload.broadcastToLevel(slot.context.level);
+                } catch (Exception failure) {
+                    LOGGER.warn("Custom task scan aborted for {}", slot.context.key.mapName(), failure);
+                    slot.clear(true);
+                }
             }
         }
     }

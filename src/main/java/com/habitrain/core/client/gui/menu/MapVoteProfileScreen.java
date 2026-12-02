@@ -60,12 +60,14 @@ public final class MapVoteProfileScreen extends Screen {
     private long previewGeneration;
     private long screenGeneration;
     private boolean saving;
+    private final ConfigUpdateContext.Session updateSession;
 
     public MapVoteProfileScreen(ConfigMenuScreen parent, String mapId) {
         super(Component.translatable("config.habitrain_core.map_profile.title"));
         this.parent = parent;
         this.mapId = mapId == null ? "" : mapId;
-        this.editable = MenuPermissions.canEditRemoteConfigs();
+        this.updateSession = parent != null ? parent.updateSession() : ConfigUpdateContext.current();
+        this.editable = MenuPermissions.canEditRemoteConfigs(updateSession.scope());
 
         MapVoteEntry entry = settings().maps.get(this.mapId);
         this.draftDisplayName = entry != null && entry.displayName != null
@@ -92,6 +94,7 @@ public final class MapVoteProfileScreen extends Screen {
 
     @Override
     protected void init() {
+        ConfigUpdateContext.activate(updateSession);
         ConfigManager.getInstance().beginClientEditing();
         snapshotDraft();
         super.init();
@@ -380,13 +383,14 @@ public final class MapVoteProfileScreen extends Screen {
 
     private void saveAndClose() {
         if (preparingPreview || saving) return;
-        if (com.habitrain.core.client.config.ClientConfigSubmission.isPending()) {
+        if (com.habitrain.core.client.config.ClientConfigSubmission.isPending()
+                || com.habitrain.core.client.config.ClientPreviewUploadCoordinator.getInstance().isPending()) {
             com.habitrain.core.client.config.ClientConfigSubmission.show(
-                    new com.habitrain.core.config.ConfigSaveResult(com.habitrain.core.config.ConfigSaveResult.Status.SUBMITTING,
-                            "正在等待上一次配置提交，请稍后再次保存"));
+                    com.habitrain.core.config.ConfigSaveResult.busy(
+                            "正在等待上一次配置或预览图提交，请稍后再次保存"));
             return;
         }
-        if (!editable || !MenuPermissions.canEditRemoteConfigs()) {
+        if (!editable || !MenuPermissions.canEditRemoteConfigs(updateSession.scope())) {
             MenuPermissions.showDeniedMessage();
             return;
         }
@@ -405,9 +409,10 @@ public final class MapVoteProfileScreen extends Screen {
             entry = MapVoteEntry.createDefault();
             voteSettings.maps.put(mapId, entry);
         }
-        String resolvedPreviewPath = pendingPreview != null ? defaultPreviewPath(mapId)
-                : (originalPreviewPath != null && !originalPreviewPath.isBlank())
-                ? originalPreviewPath : defaultPreviewPath(mapId);
+        // Keep the existing live preview path during config save when uploading a new preview;
+        // the server atomically switches previewPath to the new staged file only after upload commits.
+        String preservedPreviewPath = (originalPreviewPath != null && !originalPreviewPath.isBlank())
+                ? originalPreviewPath : (pendingPreview != null ? "" : defaultPreviewPath(mapId));
         if (entry != null) {
             entry.displayName = displayNameField.getValue().trim();
             entry.minPlayers = parsePlayers(minPlayersField.getValue());
@@ -416,15 +421,16 @@ public final class MapVoteProfileScreen extends Screen {
                 MapVoteProfileSettings profile = MapVoteProfileSettings.createDefault();
                 profile.description = descriptionField.getValue().trim();
                 profile.tags = MapVoteProfileSettings.normalizedTags(parseTags(tagsField.getValue()));
-                profile.previewPath = resolvedPreviewPath;
+                profile.previewPath = preservedPreviewPath;
                 entry.profile = profile;
             } else {
                 entry.profile = null;
             }
         }
 
+        ConfigUpdateContext.activate(updateSession);
         ConfigManager.getInstance().setModeMapVoteSettings(voteSettings);
-        var result = ConfigManager.getInstance().save();
+        var result = ConfigManager.getInstance().save(updateSession.scope(), updateSession.sceneMapKey());
         com.habitrain.core.client.config.ClientConfigSubmission.show(result);
         if (result.status() == com.habitrain.core.config.ConfigSaveResult.Status.SUBMITTING) {
             saving = true;
@@ -432,26 +438,60 @@ public final class MapVoteProfileScreen extends Screen {
             var connection = Minecraft.getInstance().getConnection();
             refreshState();
             com.habitrain.core.client.config.ClientConfigSubmission.onCompletion(confirmed -> {
-                saving = false;
                 if (generation != screenGeneration || Minecraft.getInstance().screen != this
-                        || Minecraft.getInstance().getConnection() != connection) return;
-                if (confirmed.successful()) finishSave(resolvedPreviewPath);
-                else {
+                        || Minecraft.getInstance().getConnection() != connection) {
+                    saving = false;
+                    return;
+                }
+                if (confirmed.successful()) {
+                    finishSave(preservedPreviewPath, generation, connection);
+                } else {
+                    saving = false;
                     refreshState();
                     validationError = Component.literal(confirmed.message());
                 }
             });
         } else if (result.successful()) {
-            finishSave(resolvedPreviewPath);
+            finishSave(preservedPreviewPath, screenGeneration, Minecraft.getInstance().getConnection());
         } else {
             validationError = Component.literal(result.message());
         }
     }
 
-    private void finishSave(String resolvedPreviewPath) {
+    private void finishSave(String preservedPreviewPath, long generation, Object expectedConnection) {
+        if (pendingPreview != null) {
+            saving = true;
+            validationError = Component.empty();
+            refreshState();
+            byte[] pngBytes = pendingPreview.pngBytes();
+            com.habitrain.core.client.config.ClientPreviewUploadCoordinator.getInstance().submit(
+                    mapId,
+                    requestId -> PayloadSenders.sendMapVotePreviewUpload(
+                            requestId, mapId, preservedPreviewPath, pngBytes),
+                    outcome -> {
+                        saving = false;
+                        if (generation != screenGeneration || Minecraft.getInstance().screen != this
+                                || Minecraft.getInstance().getConnection() != expectedConnection) {
+                            return;
+                        }
+                        if (outcome.success()) {
+                            // Authoritative preview & metadata cache is updated by server MapVoteProfilePayload.
+                            pendingPreview = null;
+                            parent.refreshVoteMapEntry(mapId);
+                            Minecraft.getInstance().setScreen(parent);
+                        } else {
+                            // Keep pendingPreview draft so admin can retry after fixing the rejection.
+                            validationError = outcome.message().isBlank()
+                                    ? Component.translatable("config.habitrain_core.map_profile.preview_offline")
+                                    : Component.literal(outcome.message());
+                            refreshState();
+                        }
+                    });
+            return;
+        }
+        saving = false;
         byte[] existingBytes = com.habitrain.core.client.cache.ClientMapIntroCache.getPreviewBytes(mapId);
-        byte[] previewBytes = pendingPreview != null ? pendingPreview.pngBytes()
-                : (existingBytes != null ? existingBytes : new byte[0]);
+        byte[] previewBytes = existingBytes != null ? existingBytes : new byte[0];
         String cachedDesc = profileOverride
                 ? descriptionField.getValue().trim()
                 : com.habitrain.core.client.cache.ClientMapIntroCache.getDescription(mapId);
@@ -466,19 +506,6 @@ public final class MapVoteProfileScreen extends Screen {
                         parsePlayers(maxPlayersField.getValue()),
                         previewBytes
                 );
-        try {
-            if (pendingPreview != null && !PayloadSenders.sendMapVotePreviewUpload(
-                    mapId, resolvedPreviewPath, pendingPreview.pngBytes())) {
-                validationError = Component.translatable(
-                        "config.habitrain_core.map_profile.preview_offline");
-                return;
-            }
-        } catch (RuntimeException error) {
-            HabiTrainCore.LOGGER.warn("Failed to send map vote preview for '{}'", mapId, error);
-            validationError = Component.translatable(
-                    "config.habitrain_core.map_profile.preview_pick_failed", error.getMessage());
-            return;
-        }
         com.habitrain.core.client.cache.ClientMapIntroCache.putProfile(mapId, updatedProfile);
         parent.refreshVoteMapEntry(mapId);
         Minecraft.getInstance().setScreen(parent);

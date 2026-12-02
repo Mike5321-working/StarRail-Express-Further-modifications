@@ -269,7 +269,12 @@ public final class MatchVoiceRecorder {
 
     private record CaptureClock(int tick, long nanos, Set<UUID> speakers) {}
 
-    private record RawFrame(long matchMs, short[] pcm24k) {}
+    private record RawFrame(long matchMs, float maxDist, ChannelMode mode, @Nullable UUID groupId, short[] pcm24k) {}
+
+    private static boolean sameRouting(ChannelMode aMode, @Nullable UUID aGroup, float aDist,
+                                       ChannelMode bMode, @Nullable UUID bGroup, float bDist) {
+        return aMode == bMode && Objects.equals(aGroup, bGroup) && Math.abs(aDist - bDist) <= 1.0f;
+    }
 
     private static String policyKey(RecordedVoicePolicy p) {
         return p.roleId() + "|" + p.muteSend() + "|" + p.muteReceive() + "|" + p.isolateGroup()
@@ -308,21 +313,32 @@ public final class MatchVoiceRecorder {
             this.speakerId = speakerId;
         }
 
+        private void clearPreRoll() {
+            preRoll.clear();
+            preRollSamples = 0;
+        }
+
         synchronized void push(long matchMs, float frameMaxDist, ChannelMode frameMode, @Nullable UUID frameGroup,
                   short[] pcm24k, List<VoiceUtterance> output, int[] budgetRemaining, Object outputLock) {
             long frameDurMs = Math.max(1L, Math.round(pcm24k.length * 1000.0 / ReplayVoiceData.SAMPLE_RATE));
             long frameEndMs = matchMs + frameDurMs;
             boolean voiced = hasVoiceActivity(pcm24k);
 
-            // If metadata changed or there is a large gap during active speech, flush first
-            if (activeSpeech && (frameMode != mode
-                    || !Objects.equals(frameGroup, groupId)
-                    || Math.abs(frameMaxDist - maxDist) > 1.0f
+            // If metadata changed or there is a large gap during active speech, flush first and clear pre-roll
+            if (activeSpeech && (!sameRouting(mode, groupId, maxDist, frameMode, frameGroup, frameMaxDist)
                     || matchMs - lastFrameEndMs > VAD_HANGOVER_MS)) {
                 flush(output, budgetRemaining, outputLock);
+                clearPreRoll();
             }
 
             if (!activeSpeech) {
+                if (!preRoll.isEmpty()) {
+                    RawFrame tail = preRoll.peekLast();
+                    if (tail == null || !sameRouting(tail.mode(), tail.groupId(), tail.maxDist(),
+                            frameMode, frameGroup, frameMaxDist)) {
+                        clearPreRoll();
+                    }
+                }
                 if (voiced) {
                     activeSpeech = true;
                     maxDist = frameMaxDist;
@@ -330,13 +346,14 @@ public final class MatchVoiceRecorder {
                     groupId = frameGroup;
                     chunks.clear();
                     totalSamples = 0;
-                    // Drain contiguous pre-roll breath buffer (up to 60ms)
+                    // Drain contiguous pre-roll breath buffer (up to 60ms) only for matching channel routing
                     long earliestAcceptable = matchMs - BREATH_PAD_MS - 40L;
                     startMs = matchMs;
                     boolean tookPreRoll = false;
                     while (!preRoll.isEmpty()) {
                         RawFrame pf = preRoll.removeFirst();
-                        if (pf.matchMs() >= earliestAcceptable && pf.matchMs() <= matchMs) {
+                        if (pf.matchMs() >= earliestAcceptable && pf.matchMs() <= matchMs
+                                && sameRouting(pf.mode(), pf.groupId(), pf.maxDist(), frameMode, frameGroup, frameMaxDist)) {
                             if (!tookPreRoll) {
                                 startMs = pf.matchMs();
                                 tookPreRoll = true;
@@ -351,7 +368,7 @@ public final class MatchVoiceRecorder {
                     lastFrameEndMs = frameEndMs;
                     lastActiveEndMs = frameEndMs;
                 } else {
-                    preRoll.addLast(new RawFrame(matchMs, pcm24k));
+                    preRoll.addLast(new RawFrame(matchMs, frameMaxDist, frameMode, frameGroup, pcm24k));
                     preRollSamples += pcm24k.length;
                     while (preRollSamples > BREATH_PAD_SAMPLES_24K && preRoll.size() > 1) {
                         preRollSamples -= preRoll.removeFirst().pcm24k().length;

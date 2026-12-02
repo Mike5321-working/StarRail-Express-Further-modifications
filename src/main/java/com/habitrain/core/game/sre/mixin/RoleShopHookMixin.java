@@ -25,6 +25,7 @@ public abstract class RoleShopHookMixin {
     @Unique private ShopEntry habitrain$v2Entry;
     @Unique private int habitrain$v2Index = -1;
     @Unique private int habitrain$v2Price;
+    @Unique private int habitrain$v2TemperedBase = -1;
     @Unique private boolean habitrain$v2Succeeded;
 
     @Inject(method = "tryBuy", at = @At("HEAD"), remap = false)
@@ -32,6 +33,7 @@ public abstract class RoleShopHookMixin {
         this.habitrain$v2Index = index;
         this.habitrain$v2Entry = null;
         this.habitrain$v2Price = 0;
+        this.habitrain$v2TemperedBase = -1;
         this.habitrain$v2Succeeded = false;
     }
 
@@ -41,6 +43,7 @@ public abstract class RoleShopHookMixin {
     private boolean habitrain$v2GateBuy(ShopEntry entry, Player buyer) {
         this.habitrain$v2Entry = entry;
         if (!entry.canBuy(buyer)) return false;
+        this.habitrain$v2TemperedBase = TemperanceVirtue.temperanceQuote(buyer, entry);
         int price = AppleShopComponent.effectivePrice(buyer, this.habitrain$v2Index, entry,
                 TemperanceVirtue.effectiveBuyPrice(buyer, entry));
         this.habitrain$v2Price = price;
@@ -62,11 +65,13 @@ public abstract class RoleShopHookMixin {
     private void habitrain$v2NotifyBuy(int index, CallbackInfo ci) {
         if (this.habitrain$v2Succeeded) {
             // Balance-delta detection misses free purchases and entries that grant coins themselves.
-            TemperanceVirtue.onSuccessfulBuy(this.player, this.habitrain$v2Entry, this.habitrain$v2Price);
+            TemperanceVirtue.onSuccessfulBuyWithTemperedBase(
+                    this.player, this.habitrain$v2Entry, this.habitrain$v2TemperedBase);
             RoleEventDispatcher.INSTANCE.notifyBuy(this.player, this.habitrain$v2Entry, index, this.habitrain$v2Price);
         }
         this.habitrain$v2Entry = null;
         this.habitrain$v2Index = -1;
+        this.habitrain$v2TemperedBase = -1;
         this.habitrain$v2Succeeded = false;
     }
 }

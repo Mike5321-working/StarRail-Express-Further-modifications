@@ -5,6 +5,8 @@ import com.habitrain.core.api.role.v2.behavior.WinPatch;
 import com.habitrain.core.api.role.v2.behavior.RoleWinCheckContext;
 import com.habitrain.core.api.role.v2.CompiledModifyOverlay;
 import com.habitrain.core.HabiTrainCore;
+import com.habitrain.core.api.role.v2.RoleSnapshot;
+import com.habitrain.core.role.snapshot.RoleSnapshotManager;
 import io.wifi.starrailexpress.api.SRERole;
 import io.wifi.starrailexpress.api.TMMRoles;
 import io.wifi.starrailexpress.cca.SRERoleWorldComponent;
@@ -46,28 +48,89 @@ public final class RoleV2WinHookSupport {
             return null;
         }
         try {
-            for (SRERole role : TMMRoles.ROLES.values()) {
-                if (role == null || role.identifier() == null) {
-                    continue;
-                }
-                CompiledModifyOverlay overlay = RoleOverlayAccessor.currentOverlay(role);
-                if (overlay == null || overlay.winConditionHook() == null) {
-                    continue;
-                }
-                if (!hasAssignedRole(level, role.identifier())) {
-                    continue;
-                }
-                RoleWinCheckContext ctx = new RoleWinCheckContext(
-                        level, role, true, false);
-                WinResult result = overlay.winConditionHook().check(ctx);
-                if (result != null) {
-                    return new V2WinCheck(role, result);
-                }
-            }
+            java.util.List<CandidateRole> candidates = collectCandidates(level);
+            return evaluateCandidates(candidates, id -> hasAssignedRole(level, id),
+                    role -> new RoleWinCheckContext(level, role, true, false));
         } catch (Throwable t) {
             HabiTrainCore.LOGGER.warn("[RoleV2WinHookSupport] v2 win hook evaluation failed", t);
         }
         return null;
+    }
+
+    record CandidateRole(SRERole role, @Nullable CompiledModifyOverlay overlay) {}
+
+    /**
+     * Evaluates win hooks against resolved effective role candidates (preferring the active round
+     * snapshot / assigned replaced roles over raw {@link TMMRoles#ROLES}, so KEEP_CANONICAL_ID
+     * replacements never miss MODIFY win hooks).
+     */
+    static @Nullable V2WinCheck evaluateCandidates(
+            java.util.Collection<CandidateRole> candidates,
+            java.util.function.Predicate<ResourceLocation> isAssigned,
+            java.util.function.Function<SRERole, RoleWinCheckContext> ctxFactory) {
+        if (candidates == null || candidates.isEmpty()) return null;
+        java.util.Set<ResourceLocation> evaluatedIds = new java.util.HashSet<>();
+        for (CandidateRole candidate : candidates) {
+            if (candidate == null || candidate.role() == null || candidate.role().identifier() == null) {
+                continue;
+            }
+            SRERole role = candidate.role();
+            ResourceLocation id = role.identifier();
+            if (!evaluatedIds.add(id)) {
+                continue;
+            }
+            CompiledModifyOverlay overlay = candidate.overlay() != null
+                    ? candidate.overlay()
+                    : RoleOverlayAccessor.currentOverlay(role);
+            if (overlay == null || overlay.winConditionHook() == null) {
+                continue;
+            }
+            if (!isAssigned.test(id)) {
+                continue;
+            }
+            RoleWinCheckContext ctx = ctxFactory.apply(role);
+            WinResult result = overlay.winConditionHook().check(ctx);
+            if (result != null) {
+                return new V2WinCheck(role, result);
+            }
+        }
+        return null;
+    }
+
+    private static java.util.List<CandidateRole> collectCandidates(ServerLevel level) {
+        java.util.List<CandidateRole> out = new java.util.ArrayList<>();
+        // 1) Active round snapshot (or lobby snapshot if round snapshot isn't pinned) holds the
+        //    effective replacement SRERole + its CompiledModifyOverlay even when KEEP_CANONICAL_ID is used.
+        RoleSnapshot snapshot = RoleSnapshotManager.INSTANCE.round();
+        if (snapshot == null) {
+            snapshot = RoleSnapshotManager.INSTANCE.lobby();
+        }
+        if (snapshot != null) {
+            for (var er : snapshot.effectiveRoles()) {
+                if (er != null && er.role() != null && er.role().identifier() != null) {
+                    out.add(new CandidateRole(er.role(), er.modifyOverlay()));
+                }
+            }
+        }
+        // 2) Actual assigned SRERole instances on this level (covers direct test/runtime assignments).
+        try {
+            SRERoleWorldComponent roles = SRERoleWorldComponent.KEY.get(level);
+            if (roles != null && roles.getRoles() != null) {
+                for (SRERole assigned : roles.getRoles().values()) {
+                    if (assigned != null && assigned.identifier() != null) {
+                        out.add(new CandidateRole(assigned, RoleOverlayAccessor.currentOverlay(assigned)));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 3) Fallback to TMMRoles registry for any overlaid base role not present in the snapshot.
+        for (SRERole role : TMMRoles.ROLES.values()) {
+            if (role != null && role.identifier() != null) {
+                out.add(new CandidateRole(role, RoleOverlayAccessor.currentOverlay(role)));
+            }
+        }
+        return out;
     }
 
     /** A v2 win-hook hit: the evaluated role and its result. */

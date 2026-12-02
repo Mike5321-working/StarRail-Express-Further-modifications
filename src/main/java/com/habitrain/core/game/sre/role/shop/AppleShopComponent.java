@@ -1,6 +1,7 @@
 package com.habitrain.core.game.sre.role.shop;
 
 import com.habitrain.core.HabiTrainCore;
+import com.habitrain.core.game.sre.role.HabiRoundSession;
 import io.wifi.starrailexpress.api.RoleComponent;
 import io.wifi.starrailexpress.cca.SREGameWorldComponent;
 import io.wifi.starrailexpress.cca.SREPlayerShopComponent;
@@ -11,14 +12,20 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
+import org.jetbrains.annotations.Nullable;
 import org.ladysnake.cca.api.v3.component.ComponentKey;
 import org.ladysnake.cca.api.v3.component.ComponentRegistry;
 import org.ladysnake.cca.api.v3.component.tick.ServerTickingComponent;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Target-side, owner-only round state. Never modifies upstream discounts. */
 public final class AppleShopComponent implements RoleComponent, ServerTickingComponent {
@@ -31,6 +38,7 @@ public final class AppleShopComponent implements RoleComponent, ServerTickingCom
     private int purchaseIndex = -1;
     private ApplePriceState.Quote<AppleShopSignature> purchaseQuote;
     private boolean frameOnlySync;
+    private @Nullable String activeRoundId;
 
     public AppleShopComponent(Player player) { this.player = player; }
     @Override public Player getPlayer() { return player; }
@@ -45,6 +53,7 @@ public final class AppleShopComponent implements RoleComponent, ServerTickingCom
                 player.getRandom().nextLong(), player.getRandom().nextLong() | 1L,
                 player.getRandom().nextLong(), false, quotes);
         state.advanceSyncedFrame(now);
+        saveSnapshotForCurrentPlayer();
         sync();
     }
 
@@ -95,7 +104,10 @@ public final class AppleShopComponent implements RoleComponent, ServerTickingCom
             return;
         }
         long now = player.level().getGameTime();
-        if (state.settle(now)) sync();
+        if (state.settle(now)) {
+            saveSnapshotForCurrentPlayer();
+            sync();
+        }
         var quote = state.purchaseQuote(state.role(), index, AppleShopSignature.of(entries.get(index)),
                 now, revision, frame);
         if (quote == null) {
@@ -137,18 +149,86 @@ public final class AppleShopComponent implements RoleComponent, ServerTickingCom
     }
 
     @Override public void clear() {
-        if (state.isEmpty()) return;
+        clearPlayerSnapshots(player == null ? null : player.getUUID());
+        clearLocalOnly();
+    }
+
+    private void clearLocalOnly() {
+        boolean hadState = !state.isEmpty() || shopSize != 0 || activeRoundId != null;
+        if (!hadState) return;
         state.clear();
         shopSize = 0;
+        activeRoundId = null;
         sync();
     }
 
+    /**
+     * Same-round reconnect recovery: restores active/settled red-apple quotes when the player
+     * rejoins the same running round alive with the same role and matching shop signatures.
+     * Role change, death/elimination, or shop mismatch discards the quote.
+     */
+    public void restoreOnReconnect(ServerPlayer sp, @Nullable String roundId) {
+        if (sp == null || !(sp.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String effectiveRound = (roundId != null && !roundId.isBlank())
+                ? roundId
+                : HabiRoundSession.currentRoundId(level);
+        var game = SREGameWorldComponent.KEY.get(level);
+        var role = game != null ? game.getRole(sp) : null;
+        boolean eligible = game != null && game.isRunning()
+                && !sp.isSpectator() && isAliveAndSurvivalSafe(sp) && role != null;
+        String currentRole = role != null ? role.identifier().toString() : null;
+        List<ShopEntry> entries = eligible ? ShopContent.getShopEntries(role.identifier()) : null;
+        int restoredSize = AppleShopReconnectStore.restore(
+                level.dimension(), effectiveRound, sp.getUUID(), currentRole, eligible, entries,
+                level.getGameTime(), state);
+        if (restoredSize > 0) {
+            activeRoundId = effectiveRound;
+            shopSize = restoredSize;
+            sync();
+        } else {
+            clearLocalOnly();
+        }
+    }
+
+    private void saveSnapshotForCurrentPlayer() {
+        if (player == null || !(player.level() instanceof ServerLevel level)) {
+            return;
+        }
+        String roundId = activeRoundId != null ? activeRoundId : HabiRoundSession.currentRoundId(level);
+        if (roundId != null) {
+            activeRoundId = roundId;
+            AppleShopReconnectStore.save(level.dimension(), roundId, player.getUUID(), state, shopSize);
+        }
+    }
+
+    private static boolean isAliveAndSurvivalSafe(ServerPlayer sp) {
+        try {
+            return GameUtils.isPlayerAliveAndSurvival(sp);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static void clearPlayerSnapshots(@Nullable UUID playerId) {
+        AppleShopReconnectStore.clearPlayer(playerId);
+    }
+
+    public static void resetRound(@Nullable ResourceKey<Level> dimension) {
+        AppleShopReconnectStore.resetRound(dimension);
+    }
+
+    public static void clearRuntimeState() {
+        AppleShopReconnectStore.clearAll();
+    }
+
     private void sync() {
-        if (!player.level().isClientSide) KEY.sync(player);
+        if (player != null && player.level() != null && !player.level().isClientSide) KEY.sync(player);
     }
 
     private void syncFrameOnly() {
-        if (player.level().isClientSide) return;
+        if (player == null || player.level() == null || player.level().isClientSide) return;
         frameOnlySync = true;
         try {
             KEY.sync(player);
@@ -166,9 +246,11 @@ public final class AppleShopComponent implements RoleComponent, ServerTickingCom
         }
         long now = player.level().getGameTime();
         if (state.settle(now)) {
+            saveSnapshotForCurrentPlayer();
             sync();
             player.displayClientMessage(Component.translatable("message.habitrain_core.snake_fruit.settled"), true);
         } else if (state.advanceSyncedFrame(now)) {
+            saveSnapshotForCurrentPlayer();
             syncFrameOnly();
         }
     }

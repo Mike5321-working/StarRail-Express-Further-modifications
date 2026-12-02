@@ -400,6 +400,9 @@ public final class ClientVisualPreferences {
 
     private static final Object WRITE_LOCK = new Object();
     private static volatile @Nullable Snapshot snapshot;
+    private static volatile @Nullable Float previewKineticUiBgmVolume;
+    private static volatile @Nullable Path testFileOverride;
+    private static final java.util.concurrent.atomic.AtomicInteger writeCountForTest = new java.util.concurrent.atomic.AtomicInteger();
     private static @Nullable ScheduledExecutorService saveExecutor;
     private static @Nullable ScheduledFuture<?> pendingSave;
     private static boolean dirty;
@@ -421,6 +424,7 @@ public final class ClientVisualPreferences {
         if (snapshot != null) return;
         synchronized (WRITE_LOCK) {
             if (snapshot != null) return;
+            previewKineticUiBgmVolume = null;
             AtomicJsonFiles.JsonLoad<JsonObject> result = AtomicJsonFiles.readJson(
                     file(), JsonObject.class, GSON);
             if (!result.ok()) {
@@ -566,7 +570,9 @@ public final class ClientVisualPreferences {
     private static boolean writeSnapshot(Snapshot s) {
         // Non-authoritative local client preferences: skip fsync to avoid blocking UI/IO.
         boolean saved = AtomicJsonFiles.writeJson(file(), s.toJson(), GSON, false, false);
-        if (!saved) {
+        if (saved) {
+            writeCountForTest.incrementAndGet();
+        } else {
             HabiTrainCore.LOGGER.error("无法保存客户端视觉配置 {}", file());
         }
         return saved;
@@ -581,6 +587,13 @@ public final class ClientVisualPreferences {
             if (pendingSave != null) {
                 pendingSave.cancel(false);
                 pendingSave = null;
+            }
+            Float pendingBgmPreview = previewKineticUiBgmVolume;
+            previewKineticUiBgmVolume = null;
+            if (pendingBgmPreview != null && snapshot != null
+                    && Float.compare(snapshot.kineticUiBgmVolume(), pendingBgmPreview) != 0) {
+                snapshot = snapshot.withKineticUiBgmVolume(pendingBgmPreview);
+                dirty = true;
             }
             if ((dirty || replayAudioPreviewPending) && snapshot != null) {
                 toWrite = snapshot;
@@ -600,6 +613,51 @@ public final class ClientVisualPreferences {
         }
         if (toWrite != null) {
             writeSnapshot(toWrite);
+        }
+    }
+
+    /** Test-only hook to redirect persistence to an isolated temp file and reset in-memory state. */
+    static void resetForTest(@Nullable Path overrideFile) {
+        ScheduledExecutorService exec;
+        synchronized (WRITE_LOCK) {
+            if (pendingSave != null) {
+                pendingSave.cancel(false);
+                pendingSave = null;
+            }
+            exec = saveExecutor;
+            saveExecutor = null;
+            snapshot = null;
+            previewKineticUiBgmVolume = null;
+            dirty = false;
+            replayAudioPreviewPending = false;
+            shuttingDown = false;
+            testFileOverride = overrideFile;
+            writeCountForTest.set(0);
+        }
+        if (exec != null) {
+            exec.shutdownNow();
+        }
+    }
+
+    /** Test-only helper simulating a client restart by flushing pending writes and dropping memory state. */
+    static void flushAndReloadForTest() {
+        flushAndShutdown();
+        synchronized (WRITE_LOCK) {
+            snapshot = null;
+            previewKineticUiBgmVolume = null;
+            dirty = false;
+            replayAudioPreviewPending = false;
+            shuttingDown = false;
+        }
+    }
+
+    static int writeCountForTest() {
+        return writeCountForTest.get();
+    }
+
+    static boolean isDirtyForTest() {
+        synchronized (WRITE_LOCK) {
+            return dirty;
         }
     }
 
@@ -660,7 +718,8 @@ public final class ClientVisualPreferences {
     }
 
     private static Path file() {
-        return FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
+        Path override = testFileOverride;
+        return override != null ? override : FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);
     }
 
     public static boolean isCustomTitlePanoramaEnabled() {
@@ -688,24 +747,34 @@ public final class ClientVisualPreferences {
     }
 
     public static float getKineticUiBgmVolume() {
-        return ensureLoaded().kineticUiBgmVolume();
+        Float preview = previewKineticUiBgmVolume;
+        return preview != null ? preview : ensureLoaded().kineticUiBgmVolume();
     }
 
-    /** Updates in-memory BGM volume immediately during slider drag without spamming disk writes. */
+    /**
+     * Updates live BGM volume immediately during slider press/drag without mutating the committed
+     * snapshot so releasing the slider still detects the delta against the last persisted volume.
+     */
     public static void previewKineticUiBgmVolume(float volume) {
         if (!Float.isFinite(volume)) return;
         float clamped = Math.max(0.0f, Math.min(1.0f, volume));
-        synchronized (WRITE_LOCK) {
-            Snapshot current = ensureLoaded();
-            if (current.kineticUiBgmVolume() != clamped) {
-                snapshot = current.withKineticUiBgmVolume(clamped);
-            }
-        }
+        ensureLoaded();
+        previewKineticUiBgmVolume = clamped;
     }
 
     public static boolean setKineticUiBgmVolume(float volume) {
         float clamped = Float.isFinite(volume) ? Math.max(0.0f, Math.min(1.0f, volume)) : DEFAULT_KINETIC_UI_BGM_VOLUME;
-        return update(s -> s.withKineticUiBgmVolume(clamped));
+        synchronized (WRITE_LOCK) {
+            Snapshot current = ensureLoaded();
+            previewKineticUiBgmVolume = null;
+            if (Float.compare(current.kineticUiBgmVolume(), clamped) == 0) {
+                return true;
+            }
+            snapshot = current.withKineticUiBgmVolume(clamped);
+            dirty = true;
+            scheduleSaveLocked();
+            return true;
+        }
     }
 
     public static boolean isKineticUiAutoEnter() {

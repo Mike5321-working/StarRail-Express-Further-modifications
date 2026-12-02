@@ -31,7 +31,7 @@ public final class TaskWeightCurves {
             return null;
         }
         List<TaskDefinition> allTasks = com.habitrain.core.api.TaskRegistry.getAll().stream()
-                .filter(t -> builtinSreTaskIds.contains(t.getTaskId()))
+                .filter(t -> com.habitrain.core.task.TaskPoolBuilder.isBuiltinSreTask(t, builtinSreTaskIds))
                 .toList();
         List<TaskDefinition> filtered = activeMode.filterAvailableTasks(allTasks, sp);
         if (filtered == null || filtered.isEmpty()) {

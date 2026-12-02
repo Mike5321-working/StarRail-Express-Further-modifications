@@ -117,23 +117,17 @@ public class RoleMethodDispatcherMixin {
 
         // 默剧杀手：可做任务但不加金币，并累计狂暴折扣
         if (isMimeKiller(player)) {
-            try {
-                ProgressionDataManager.onRoundQuestFinished(player, quest);
-                SRERole role = getCurrentRole(player);
-                if (role != null) {
-                    role.onFinishQuest(player, quest);
-                }
-                try {
-                    MimeKillerComponent.KEY.maybeGet(player).ifPresent(MimeKillerComponent::onTaskComplete);
-                } catch (Exception failure) { LOGGER.warn("Failed to apply Mime task completion discount", failure); }
-                ci.cancel();
-                LOGGER.info("[Reward] 默剧杀手任务无金币，狂暴折扣+50: {}", player.getName().getString());
-            } catch (Exception e) {
-                LOGGER.error("[Reward] 默剧杀手任务处理失败", e);
-            }
-            if (ci.isCancelled()) {
-                habitrain$postQuestEffects(player, quest, taskStreak, isParallelTask, true);
-            }
+            SRERole role = getCurrentRole(player);
+            // 在首次副作用前锁定接管分支，防止角色回调抛错后重入上游奖励流程
+            ci.cancel();
+            com.habitrain.core.game.sre.task.QuestTakeoverExecutor.execute(
+                    () -> ProgressionDataManager.onRoundQuestFinished(player, quest),
+                    null,
+                    role == null ? null : () -> role.onFinishQuest(player, quest),
+                    () -> MimeKillerComponent.KEY.maybeGet(player).ifPresent(MimeKillerComponent::onTaskComplete),
+                    () -> habitrain$postQuestEffects(player, quest, taskStreak, isParallelTask, true),
+                    "默剧杀手任务");
+            LOGGER.info("[Reward] 默剧杀手任务无金币，狂暴折扣+50: {}", player.getName().getString());
             return;
         }
 
@@ -147,48 +141,48 @@ public class RoleMethodDispatcherMixin {
             if (progressionOpt.isEmpty()) {
                 return;
             }
-            try {
-                SRERole role = getCurrentRole(player);
-                ProgressionDataManager.onRoundQuestFinished(player, quest);
-
-                if (role != null) {
-                    int streakBonus = Math.min(taskStreak * io.wifi.starrailexpress.game.GameConstants.STREAK_BONUS_PER_LEVEL,
-                            io.wifi.starrailexpress.game.GameConstants.MAX_STREAK_BONUS);
-                    float rewardMultiplier = isParallelTask
-                            ? io.wifi.starrailexpress.game.GameConstants.PARALLEL_TASK_REWARD_MULTIPLIER
-                            : 1f;
-                    if (role.isInnocent() || role.isNeutrals()) {
-                        int actualReward = (int) ((config.goldReward + streakBonus) * rewardMultiplier);
-                        SREPlayerShopComponent.KEY.maybeGet(player).ifPresent(shop -> {
-                            shop.addToBalance(actualReward);
-                            LOGGER.info("[Reward] 自定义金币奖励 (替换SRE基础): {} (并列={}, 连击加成={}) 给 {}",
-                                    actualReward, isParallelTask, streakBonus, player.getName().getString());
-                        });
-                    } else if (role.isKiller() && !role.isNeutrals() && !role.isInnocent()) {
-                        // 对齐上游：杀手自身做伪装任务不拿基础任务金币，保持上游 killerTaskIncome 分支
-                        int killerGain = (int) (io.wifi.starrailexpress.SREConfig.instance().killerTaskIncome * rewardMultiplier);
-                        if (killerGain > 0) {
-                            player.level().players().forEach(a -> {
-                                SRERole aRole = getCurrentRole(a);
-                                if (aRole != null && aRole.canUseKiller() && !aRole.isNeutrals() && !aRole.isInnocent()) {
-                                    SREPlayerShopComponent.KEY.maybeGet(a).ifPresent(s -> s.addToBalance(killerGain));
-                                }
-                            });
-                        }
-                    }
-
-                    role.onFinishQuest(player, quest);
-                }
-                ci.cancel();
-            } catch (Exception e) {
-                LOGGER.error("[Reward] 发放自定义金币奖励失败", e);
-            }
-            if (ci.isCancelled()) {
-                habitrain$postQuestEffects(player, quest, taskStreak, isParallelTask, true);
-            }
+            SRERole role = getCurrentRole(player);
+            // 在首次副作用前锁定唯一结算分支，并隔离角色回调异常
+            ci.cancel();
+            com.habitrain.core.game.sre.task.QuestTakeoverExecutor.execute(
+                    () -> ProgressionDataManager.onRoundQuestFinished(player, quest),
+                    role == null ? null : () -> habitrain$applyCustomGoldReward(player, role, config, taskStreak, isParallelTask),
+                    role == null ? null : () -> role.onFinishQuest(player, quest),
+                    null,
+                    () -> habitrain$postQuestEffects(player, quest, taskStreak, isParallelTask, true),
+                    "自定义金币奖励");
             return;
         }
 
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private static void habitrain$applyCustomGoldReward(Player player, SRERole role, TaskConfigEntry config,
+                                                        int taskStreak, boolean isParallelTask) {
+        int streakBonus = Math.min(taskStreak * io.wifi.starrailexpress.game.GameConstants.STREAK_BONUS_PER_LEVEL,
+                io.wifi.starrailexpress.game.GameConstants.MAX_STREAK_BONUS);
+        float rewardMultiplier = isParallelTask
+                ? io.wifi.starrailexpress.game.GameConstants.PARALLEL_TASK_REWARD_MULTIPLIER
+                : 1f;
+        if (role.isInnocent() || role.isNeutrals()) {
+            int actualReward = (int) ((config.goldReward + streakBonus) * rewardMultiplier);
+            SREPlayerShopComponent.KEY.maybeGet(player).ifPresent(shop -> {
+                shop.addToBalance(actualReward);
+                LOGGER.info("[Reward] 自定义金币奖励 (替换SRE基础): {} (并列={}, 连击加成={}) 给 {}",
+                        actualReward, isParallelTask, streakBonus, player.getName().getString());
+            });
+        } else if (role.isKiller() && !role.isNeutrals() && !role.isInnocent()) {
+            // 对齐上游：杀手自身做伪装任务不拿基础任务金币，保持上游 killerTaskIncome 分支
+            int killerGain = (int) (io.wifi.starrailexpress.SREConfig.instance().killerTaskIncome * rewardMultiplier);
+            if (killerGain > 0) {
+                player.level().players().forEach(a -> {
+                    SRERole aRole = getCurrentRole(a);
+                    if (aRole != null && aRole.canUseKiller() && !aRole.isNeutrals() && !aRole.isInnocent()) {
+                        SREPlayerShopComponent.KEY.maybeGet(a).ifPresent(s -> s.addToBalance(killerGain));
+                    }
+                });
+            }
+        }
     }
 
     @Inject(

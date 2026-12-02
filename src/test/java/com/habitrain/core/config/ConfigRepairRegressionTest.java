@@ -133,4 +133,84 @@ class ConfigRepairRegressionTest {
         ConfigManager.setClientSaveHandler((base, draft, revision) -> { assertEquals(2, revision); return ConfigSaveResult.unchanged(); });
         try { assertTrue(manager.save().successful()); } finally { ConfigManager.setClientSaveHandler(null); }
     }
+
+    @Test void subdirectoryMapIdAllowsUnrelatedAndMapSpecificPatchSubmissions() throws Exception {
+        assertTrue(ConfigValidation.isValidRelativeMapId("season1/station_alpha"));
+        assertTrue(ConfigValidation.isValidRelativeMapId("pack/sub/map_01"));
+        assertFalse(ConfigValidation.isValidRelativeMapId("../escape"));
+        assertFalse(ConfigValidation.isValidRelativeMapId("/leading_slash"));
+        assertFalse(ConfigValidation.isValidRelativeMapId("trailing/"));
+        assertFalse(ConfigValidation.isValidRelativeMapId("a//b"));
+        assertFalse(ConfigValidation.isValidRelativeMapId("a\\b"));
+        assertFalse(ConfigValidation.isValidRelativeMapId("ns:map"));
+
+        Path file = directory.resolve("subdir_config.json");
+        ConfigManager manager = new ConfigManager(new ConfigStore(file.toFile()));
+        ModeMapVoteSettings vote = manager.getModeMapVoteSettings();
+        MapVoteEntry subEntry = MapVoteEntry.createDefault();
+        subEntry.displayName = "Sub Alpha";
+        vote.maps.put("season1/station_alpha", subEntry);
+        manager.setModeMapVoteSettings(vote);
+        assertEquals(ConfigSaveResult.Status.SAVED, manager.save().status());
+
+        // 1) Submitting an unrelated field (global sheriffCountDivisor) succeeds despite subdir map ID
+        var before1 = JsonParser.parseString(manager.toJsonString()).getAsJsonObject();
+        var after1 = before1.deepCopy();
+        after1.getAsJsonObject("global").addProperty("sheriffCountDivisor", 7);
+        var patch1 = ConfigPatch.diff(before1, after1);
+        var res1 = manager.submitPatch(patch1, manager.revision(), ConfigUpdateScope.FULL_MOD_MENU, "");
+        assertEquals(ConfigSaveResult.Status.SAVED, res1.status(), "subdir map ID must not block unrelated config patch");
+        assertEquals(7, manager.getSheriffCountDivisor());
+
+        // 2) Submitting an edit specifically to the subdirectory map entry also succeeds
+        var before2 = JsonParser.parseString(manager.toJsonString()).getAsJsonObject();
+        var after2 = before2.deepCopy();
+        after2.getAsJsonObject("modeMapVote").getAsJsonObject("maps")
+                .getAsJsonObject("season1/station_alpha").addProperty("displayName", "Renamed Sub Alpha");
+        var patch2 = ConfigPatch.diff(before2, after2);
+        var res2 = manager.submitPatch(patch2, manager.revision(), ConfigUpdateScope.BACKPACK_MAP_VOTE, "");
+        assertEquals(ConfigSaveResult.Status.SAVED, res2.status());
+        assertEquals("Renamed Sub Alpha", manager.getModeMapVoteSettings().maps.get("season1/station_alpha").displayName);
+    }
+
+    @Test void pureModeAndMapReorderingCommitsIncrementsRevisionAndPersistsOrder() throws Exception {
+        Path file = directory.resolve("reorder_config.json");
+        ConfigManager manager = new ConfigManager(new ConfigStore(file.toFile()));
+        ModeMapVoteSettings vote = manager.getModeMapVoteSettings();
+        vote.modes.clear();
+        vote.modes.put("mode_a", ModeVoteEntry.createDefault());
+        vote.modes.put("mode_b", ModeVoteEntry.createDefault());
+        vote.maps.clear();
+        vote.maps.put("map_1", MapVoteEntry.createDefault());
+        vote.maps.put("map_2", MapVoteEntry.createDefault());
+        manager.setModeMapVoteSettings(vote);
+        assertEquals(ConfigSaveResult.Status.SAVED, manager.save().status());
+        long revBefore = manager.revision();
+        var voteJsonBefore = manager.getModeMapVoteSettings().toJson();
+
+        // Build pure reorder patch (mode_b before mode_a, map_2 before map_1)
+        var beforeRoot = JsonParser.parseString(manager.toJsonString()).getAsJsonObject();
+        var afterRoot = beforeRoot.deepCopy();
+        var reorderedModes = new com.google.gson.JsonObject();
+        reorderedModes.add("mode_b", beforeRoot.getAsJsonObject("modeMapVote").getAsJsonObject("modes").get("mode_b").deepCopy());
+        reorderedModes.add("mode_a", beforeRoot.getAsJsonObject("modeMapVote").getAsJsonObject("modes").get("mode_a").deepCopy());
+        var reorderedMaps = new com.google.gson.JsonObject();
+        reorderedMaps.add("map_2", beforeRoot.getAsJsonObject("modeMapVote").getAsJsonObject("maps").get("map_2").deepCopy());
+        reorderedMaps.add("map_1", beforeRoot.getAsJsonObject("modeMapVote").getAsJsonObject("maps").get("map_1").deepCopy());
+        afterRoot.getAsJsonObject("modeMapVote").add("modes", reorderedModes);
+        afterRoot.getAsJsonObject("modeMapVote").add("maps", reorderedMaps);
+
+        var patch = ConfigPatch.diff(beforeRoot, afterRoot);
+        var result = manager.submitPatch(patch, revBefore, ConfigUpdateScope.BACKPACK_MAP_VOTE, "");
+        assertEquals(ConfigSaveResult.Status.SAVED, result.status(), "pure reordering must save, not NO_CHANGE");
+        assertTrue(manager.revision() > revBefore, "revision must increment on pure reordering");
+        assertFalse(ConfigPatch.equalsPreservingOrder(voteJsonBefore, manager.getModeMapVoteSettings().toJson()),
+                "profile broadcast check must detect pure reordering");
+
+        // Reload from disk and verify persisted key order matches
+        ConfigRepository reloaded = new ConfigRepository();
+        new ConfigStore(file.toFile()).load(reloaded);
+        assertEquals(java.util.List.of("mode_b", "mode_a"), new java.util.ArrayList<>(reloaded.getModeMapVote().modes.keySet()));
+        assertEquals(java.util.List.of("map_2", "map_1"), new java.util.ArrayList<>(reloaded.getModeMapVote().maps.keySet()));
+    }
 }

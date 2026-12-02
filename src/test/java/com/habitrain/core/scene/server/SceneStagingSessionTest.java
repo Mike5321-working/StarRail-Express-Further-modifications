@@ -55,6 +55,41 @@ class SceneStagingSessionTest {
         assertEquals("sodium=false", session.clientEnvironment());
     }
 
+    @Test
+    void finalCommitGateReverifiesPermissionMenuGateAndTargetConfigRevision() {
+        SceneStagingSession session = session(2_000L);
+        String expectedRev = "enabled=true|profile={\"speed\":1.0}";
+        session.setExpectedConfigRevision(expectedRev);
+
+        // Happy path: OP2 + not menu-blocked + target config unchanged
+        assertEquals(SceneStagingSession.ValidationFailure.NONE,
+                SceneStagingService.evaluateFinalCommitGate(
+                        session, requester, true, false,
+                        "tool", "map1", "minecraft:overworld",
+                        expectedRev, expectedRev, 1_000L));
+
+        // OP2 revoked before commit
+        assertEquals(SceneStagingSession.ValidationFailure.PERMISSION_LOST,
+                SceneStagingService.evaluateFinalCommitGate(
+                        session, requester, false, false,
+                        "tool", "map1", "minecraft:overworld",
+                        expectedRev, expectedRev, 1_000L));
+
+        // MenuGate blocked before commit
+        assertEquals(SceneStagingSession.ValidationFailure.PERMISSION_LOST,
+                SceneStagingService.evaluateFinalCommitGate(
+                        session, requester, true, true,
+                        "tool", "map1", "minecraft:overworld",
+                        expectedRev, expectedRev, 1_000L));
+
+        // Target config changed or background deleted before commit
+        assertEquals(SceneStagingSession.ValidationFailure.CONFIG_CHANGED,
+                SceneStagingService.evaluateFinalCommitGate(
+                        session, requester, true, false,
+                        "tool", "map1", "minecraft:overworld",
+                        expectedRev, "enabled=true|profile={\"speed\":2.5}", 1_000L));
+    }
+
     private SceneStagingSession session(long expiresAt) {
         return new SceneStagingSession("stage", requester, "map1", "minecraft:overworld",
                 "tool", descriptor, null, expiresAt);

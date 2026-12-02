@@ -79,6 +79,8 @@ public final class LifecycleEventsRegistrar {
             ConfigManager.getInstance().applyMinigameEnforcement(server);
             // 角色状态 v2：绑定实时 server 引用供 CCA store 与状态同步解析
             com.habitrain.core.role.state.RuntimeRoleServer.INSTANCE.bind(server);
+            com.habitrain.core.task.TaskManager.getInstance().bindWorldStore(
+                    server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT));
             // 所有 entrypoint（含本 mod 与依赖 DLC）已在此前完成注册，
             // 现在冻结注册表，禁止运行期注册导致 CME 与状态不一致。
             // freeze() 仅在 CoreLifecycleScope 内生效，防止 DLC 误调提前冻住注册表。
@@ -96,10 +98,10 @@ public final class LifecycleEventsRegistrar {
             try {
                 ServerLevel overworld = server.getLevel(Level.OVERWORLD);
                 if (overworld != null) {
-                    var discoveredMaps = SREIntegration.discoverServerMaps(overworld);
+                    var discovery = SREIntegration.discoverServerMapsResult(overworld);
                     ConfigManager.getInstance().syncAndPruneMaps(
                             GameModeRegistry.getAllIds(),
-                            discoveredMaps);
+                            discovery);
                 }
             } catch (Throwable t) {
                 com.habitrain.core.internal.FailurePolicy.rethrowIfFatal(t);
@@ -222,6 +224,7 @@ public final class LifecycleEventsRegistrar {
                 }
             }
         });
+        cleanup.run("round reconnect state", com.habitrain.core.game.sre.role.HabiRoundSession::clearAll);
         cleanup.run("sloth sleeping", com.habitrain.core.game.sre.role.sins.component.SlothComponent::clearRuntimeState);
         cleanup.run("role handshake gate", com.habitrain.core.role.config.RoleHandshakeGate.INSTANCE::clearAll);
         cleanup.run("role server reference", com.habitrain.core.role.state.RuntimeRoleServer.INSTANCE::unbind);
@@ -284,6 +287,8 @@ public final class LifecycleEventsRegistrar {
             resyncActiveTaskOnJoin(player);
             // Mod 菜单访问门控同步：让客户端立即按授权状态决定是否锁定受门控页面
             MenuGatePayload.sendToPlayer(player);
+            // 同步节制（Temperance）条目级购买记录，避免重连后客户端价格显示偏移
+            com.habitrain.core.game.sre.modifier.virtue.TemperanceVirtue.syncTo(player);
             // 处理离线背包里遗留的刀耐久组件，确保全局开关对刚上线玩家同样生效。
             com.habitrain.core.game.sre.mode.KnifeDurabilityToggleService.applyToPlayer(player);
             // 休息区/重连可能在主世界，对局在另一维度：按 UUID 解析 MATCH 模式。

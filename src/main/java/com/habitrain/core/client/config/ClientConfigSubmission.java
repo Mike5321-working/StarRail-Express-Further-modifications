@@ -10,6 +10,7 @@ import net.fabricmc.api.Environment;
 import net.fabricmc.api.EnvType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import org.jetbrains.annotations.Nullable;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
@@ -21,6 +22,23 @@ public final class ClientConfigSubmission {
     private static long startedAt;
     private static java.util.function.Consumer<ConfigSaveResult> completion;
     private ClientConfigSubmission() {}
+
+    /** Reusable handler wired into {@link ConfigManager} preserving explicit scope & scene map key. */
+    public static ConfigManager.ClientSaveHandler handler() {
+        return new ConfigManager.ClientSaveHandler() {
+            @Override
+            public ConfigSaveResult submit(String baseJson, String draftJson, long baseRevision) {
+                return ClientConfigSubmission.submit(baseJson, draftJson, baseRevision, null, null);
+            }
+
+            @Override
+            public ConfigSaveResult submit(String baseJson, String draftJson, long baseRevision,
+                                           @Nullable ConfigUpdateScope scope, @Nullable String sceneMapKey) {
+                return ClientConfigSubmission.submit(baseJson, draftJson, baseRevision, scope, sceneMapKey);
+            }
+        };
+    }
+
     public static void init() {
         ClientPlayNetworking.registerGlobalReceiver(ConfigResultPayload.TYPE, (result, context) -> {
             var expected = context.player().connection;
@@ -37,24 +55,60 @@ public final class ClientConfigSubmission {
         net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
                 finish(ConfigSaveResult.failed("连接已断开，草稿未确认保存")));
     }
+
     public static ConfigSaveResult submit(String baseJson, String draftJson, long baseRevision) {
-        if (pendingId != null) return new ConfigSaveResult(ConfigSaveResult.Status.SUBMITTING, "正在等待服务器确认");
+        return submit(baseJson, draftJson, baseRevision, null, null);
+    }
+
+    public static ConfigSaveResult submit(String baseJson, String draftJson, long baseRevision,
+                                          @Nullable ConfigUpdateScope explicitScope,
+                                          @Nullable String explicitSceneMapKey) {
+        if (pendingId != null) {
+            return ConfigSaveResult.busy("正在等待上一项服务器配置确认，请稍后再次保存");
+        }
         if (Minecraft.getInstance().getConnection() == null) return ConfigSaveResult.failed("连接已断开，草稿未提交");
         if (baseRevision < 0 || !ClientPlayNetworking.canSend(ConfigUpdatePayload.TYPE)) return ConfigSaveResult.failed("服务器不支持配置确认协议，请使用配套版本");
         try {
-            var scope = ConfigUpdateContext.currentScope(); String sceneMap = ConfigUpdateContext.currentSceneMapKey();
-            JsonObject patch = ConfigPatch.filtered(ConfigPatch.diff(JsonParser.parseString(baseJson).getAsJsonObject(), JsonParser.parseString(draftJson).getAsJsonObject()), scope, sceneMap);
-            if (ConfigPatch.empty(patch) && scope != ConfigUpdateScope.ADMIN_SCENE_TOOL && scope != ConfigUpdateScope.FULL_MOD_MENU) return ConfigSaveResult.unchanged();
-            JsonObject request = new JsonObject(); String id = UUID.randomUUID().toString();
-            request.addProperty("protocol", ConfigPatch.PROTOCOL); request.addProperty("requestId", id); request.addProperty("baseRevision", baseRevision); request.add("patch", patch);
-            String wire = ConfigUpdateScope.attachToConfigJson(request.toString(), scope, sceneMap);
-            if (wire.getBytes(StandardCharsets.UTF_8).length > ConfigPatch.MAX_BYTES) return ConfigSaveResult.failed("本次修改超过网络大小限制，请分次保存");
-            pendingId = id; submittedJson = draftJson; startedAt = System.nanoTime();
-            try { ClientPlayNetworking.send(new ConfigUpdatePayload(wire)); }
+            ConfigUpdateScope scope = explicitScope != null ? explicitScope : ConfigUpdateContext.currentScope();
+            String sceneMap = explicitSceneMapKey != null ? explicitSceneMapKey.trim() : ConfigUpdateContext.currentSceneMapKey();
+            WirePreparation prep = prepareWireRequest(baseJson, draftJson, baseRevision, scope, sceneMap);
+            if (prep.immediateResult() != null) return prep.immediateResult();
+            pendingId = prep.requestId(); submittedJson = draftJson; startedAt = System.nanoTime();
+            try { ClientPlayNetworking.send(new ConfigUpdatePayload(prep.wireJson())); }
             catch (RuntimeException error) { clear(); return ConfigSaveResult.failed("配置提交失败：" + error.getMessage()); }
             return new ConfigSaveResult(ConfigSaveResult.Status.SUBMITTING, "正在提交服务器配置");
         } catch (RuntimeException error) { return ConfigSaveResult.failed("配置输入无效：" + error.getMessage()); }
     }
+
+    public record WirePreparation(@Nullable String requestId, @Nullable String wireJson,
+                                  @Nullable ConfigSaveResult immediateResult) {}
+
+    /** Builds the scoped patch wire payload without depending on Minecraft networking. */
+    public static WirePreparation prepareWireRequest(String baseJson, String draftJson, long baseRevision,
+                                                     @Nullable ConfigUpdateScope explicitScope,
+                                                     @Nullable String explicitSceneMapKey) {
+        ConfigUpdateScope scope = explicitScope != null ? explicitScope : ConfigUpdateContext.currentScope();
+        String sceneMap = explicitSceneMapKey != null ? explicitSceneMapKey.trim() : ConfigUpdateContext.currentSceneMapKey();
+        JsonObject patch = ConfigPatch.filtered(
+                ConfigPatch.diff(JsonParser.parseString(baseJson).getAsJsonObject(),
+                        JsonParser.parseString(draftJson).getAsJsonObject()),
+                scope, sceneMap);
+        if (ConfigPatch.empty(patch) && scope != ConfigUpdateScope.ADMIN_SCENE_TOOL && scope != ConfigUpdateScope.FULL_MOD_MENU) {
+            return new WirePreparation(null, null, ConfigSaveResult.unchanged());
+        }
+        JsonObject request = new JsonObject();
+        String id = UUID.randomUUID().toString();
+        request.addProperty("protocol", ConfigPatch.PROTOCOL);
+        request.addProperty("requestId", id);
+        request.addProperty("baseRevision", baseRevision);
+        request.add("patch", patch);
+        String wire = ConfigUpdateScope.attachToConfigJson(request.toString(), scope, sceneMap);
+        if (wire.getBytes(StandardCharsets.UTF_8).length > ConfigPatch.MAX_BYTES) {
+            return new WirePreparation(null, null, ConfigSaveResult.failed("本次修改超过网络大小限制，请分次保存"));
+        }
+        return new WirePreparation(id, wire, null);
+    }
+
     private static void accept(ConfigResultPayload result) {
         if (!java.util.Objects.equals(pendingId, result.requestId())) return;
         String submitted = submittedJson;
@@ -82,6 +136,11 @@ public final class ClientConfigSubmission {
     public static void clear() { pendingId = null; submittedJson = null; startedAt = 0; completion = null; }
     public static void show(ConfigSaveResult result) {
         var player = Minecraft.getInstance().player;
-        if (player != null) player.displayClientMessage(Component.literal((result.successful() ? "§a" : result.status() == ConfigSaveResult.Status.SUBMITTING ? "§e" : "§c") + result.message()), true);
+        if (player != null) {
+            String color = result.successful() ? "§a"
+                    : (result.status() == ConfigSaveResult.Status.SUBMITTING || result.status() == ConfigSaveResult.Status.BUSY)
+                    ? "§e" : "§c";
+            player.displayClientMessage(Component.literal(color + result.message()), true);
+        }
     }
 }

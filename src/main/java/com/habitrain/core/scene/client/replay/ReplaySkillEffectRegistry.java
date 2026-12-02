@@ -321,6 +321,17 @@ public final class ReplaySkillEffectRegistry {
      */
     public static List<ReplaySkillFallbackHud.ToastEntry> collectFallbackToasts(
             ReplayBoardModel model, double matchTick, @Nullable Predicate<ReplaySkillFallbackHud.ToastEntry> filter) {
+        return collectFallbackToasts(model, matchTick, filter, null);
+    }
+
+    /**
+     * Collects active fallback / tactical toast entries at {@code matchTick}, optionally gating
+     * role names and accent colors through {@code roleRevealed} to respect export identity-reveal settings.
+     */
+    public static List<ReplaySkillFallbackHud.ToastEntry> collectFallbackToasts(
+            ReplayBoardModel model, double matchTick,
+            @Nullable Predicate<ReplaySkillFallbackHud.ToastEntry> filter,
+            @Nullable Predicate<UUID> roleRevealed) {
         if (model == null) return List.of();
         SkillIndex index = model.skillIndex(false);
         List<SkillSignal> signals = index.signals();
@@ -339,14 +350,17 @@ public final class ReplaySkillEffectRegistry {
             if (!needsToast) continue;
             ReplayBoardModel.Actor actor = model.participant(s.actorUuid());
             String actorName = actor != null ? actor.p.name() : "Unknown";
-            String roleName = s.actorRoleId() != null && !s.actorRoleId().isBlank()
+            boolean revealed = roleRevealed == null || (s.actorUuid() != null && roleRevealed.test(s.actorUuid()));
+            String roleName = !revealed ? ""
+                    : (s.actorRoleId() != null && !s.actorRoleId().isBlank()
                     ? ReplayBoardTexts.role(s.actorRoleId()).getString()
-                    : (actor != null ? actor.role.getString() : "");
+                    : (actor != null ? actor.role.getString() : ""));
+            int accentColor = revealed ? s.accentColor() : ReplayPalette.TEXT_MUTED;
             String skillName = (s.displayName() != null && !s.displayName().isBlank())
                     ? s.displayName() : prettySkillName(s.id());
             var entry = new ReplaySkillFallbackHud.ToastEntry(
                     s.eventId(), s.tick(), actorName, roleName, skillName,
-                    s.accentColor(), s.id(), age / ReplaySkillFallbackHud.TOAST_DURATION_TICKS);
+                    accentColor, s.id(), age / ReplaySkillFallbackHud.TOAST_DURATION_TICKS);
             if (filter == null || filter.test(entry)) out.add(entry);
         }
         return out;

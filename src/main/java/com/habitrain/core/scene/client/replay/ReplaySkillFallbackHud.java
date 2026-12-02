@@ -84,8 +84,14 @@ public final class ReplaySkillFallbackHud {
 
     public static List<ToastEntry> collectActive(ReplayBoardModel model, double matchTick,
                                                  @Nullable Predicate<ToastEntry> filter) {
+        return collectActive(model, matchTick, filter, null);
+    }
+
+    public static List<ToastEntry> collectActive(ReplayBoardModel model, double matchTick,
+                                                 @Nullable Predicate<ToastEntry> filter,
+                                                 @Nullable Predicate<java.util.UUID> roleRevealed) {
         if (model == null) return List.of();
-        List<ToastEntry> raw = ReplaySkillEffectRegistry.collectFallbackToasts(model, matchTick, filter);
+        List<ToastEntry> raw = ReplaySkillEffectRegistry.collectFallbackToasts(model, matchTick, filter, roleRevealed);
         if (raw.size() <= MAX_VISIBLE_TOASTS) return raw;
         List<ToastEntry> sorted = new ArrayList<>(raw);
         sorted.sort(Comparator.comparingDouble(ToastEntry::triggerTick).reversed().thenComparingInt(ToastEntry::id));
@@ -99,7 +105,14 @@ public final class ReplaySkillFallbackHud {
     public static void renderOnCanvas(ReplayVideoCanvas canvas, ReplayBoardModel model, double matchTick,
                                       float vpX, float vpY, float vpW, float vpH,
                                       boolean rightAligned, float alpha) {
-        renderEntriesOnCanvas(canvas, collectActive(model, matchTick), vpX, vpY, vpW, vpH,
+        renderOnCanvas(canvas, model, matchTick, vpX, vpY, vpW, vpH, rightAligned, alpha, null);
+    }
+
+    public static void renderOnCanvas(ReplayVideoCanvas canvas, ReplayBoardModel model, double matchTick,
+                                      float vpX, float vpY, float vpW, float vpH,
+                                      boolean rightAligned, float alpha,
+                                      @Nullable Predicate<java.util.UUID> roleRevealed) {
+        renderEntriesOnCanvas(canvas, collectActive(model, matchTick, null, roleRevealed), vpX, vpY, vpW, vpH,
                 rightAligned, false, false, MAX_VISIBLE_TOASTS, alpha);
     }
 
@@ -107,7 +120,16 @@ public final class ReplaySkillFallbackHud {
                                       float vpX, float vpY, float vpW, float vpH,
                                       boolean rightAligned, boolean bottomAligned, boolean compact,
                                       int maxVisible, float alpha) {
-        renderEntriesOnCanvas(canvas, collectActive(model, matchTick), vpX, vpY, vpW, vpH,
+        renderOnCanvas(canvas, model, matchTick, vpX, vpY, vpW, vpH,
+                rightAligned, bottomAligned, compact, maxVisible, alpha, null);
+    }
+
+    public static void renderOnCanvas(ReplayVideoCanvas canvas, ReplayBoardModel model, double matchTick,
+                                      float vpX, float vpY, float vpW, float vpH,
+                                      boolean rightAligned, boolean bottomAligned, boolean compact,
+                                      int maxVisible, float alpha,
+                                      @Nullable Predicate<java.util.UUID> roleRevealed) {
+        renderEntriesOnCanvas(canvas, collectActive(model, matchTick, null, roleRevealed), vpX, vpY, vpW, vpH,
                 rightAligned, bottomAligned, compact, maxVisible, alpha);
     }
 

@@ -18,6 +18,7 @@ public final class NetworkRegistrar {
         ActiveTaskPayload.register(); count++;
         ConfigUpdatePayload.register(); count++;
         AppleShopBuyPayload.register(); count++;
+        TemperanceStateSyncPayload.register(); count++;
         ConfigResultPayload.register(); count++;
         ShaderReportRequestPayload.register(); count++;
         ShaderConfigPayload.register(); count++;
@@ -28,6 +29,7 @@ public final class NetworkRegistrar {
         OptionVoteCastPayload.register(); count++;
         MapVoteProfilePayload.register(); count++;
         MapVotePreviewUploadPayload.register(); count++;
+        MapVotePreviewUploadResultPayload.register(); count++;
         MapVoteLaunchTransitionPayload.register(); count++;
         MapVoteLaunchAbortPayload.register(); count++;
         MapVoteProgressPayload.register(); count++;

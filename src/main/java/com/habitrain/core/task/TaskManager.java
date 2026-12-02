@@ -36,10 +36,109 @@ public class TaskManager {
     /** SRE 游戏状态提供者 — 通过 setter 注入以解除对 SRE 具体类的编译依赖。 */
     private GameStateProvider gameStateProvider;
 
-    private record PendingReclaim(TaskInstance task) {}
+    private record PendingReclaim(String fullId, UUID instanceId, @org.jetbrains.annotations.Nullable TaskInstance liveTask) {}
+
+    private static final String PENDING_RECLAIM_FILE = "habitrain_pending_task_reclaims.json";
+    private static final com.google.gson.Gson RECLAIM_GSON = new com.google.gson.GsonBuilder().setPrettyPrinting().create();
+    private final Object reclaimStoreLock = new Object();
+    private volatile @org.jetbrains.annotations.Nullable java.nio.file.Path reclaimStorePath;
 
     /** Offline players whose tasks were dropped at round end; reclaim on JOIN (thread-safe queue per player). */
     private final ConcurrentHashMap<UUID, Queue<PendingReclaim>> pendingReclaim = new ConcurrentHashMap<>();
+
+    /** Binds world-save persistence for offline task reclaims and reloads any unfinished records across restarts. */
+    public void bindWorldStore(@org.jetbrains.annotations.Nullable java.nio.file.Path worldRoot) {
+        synchronized (reclaimStoreLock) {
+            reclaimStorePath = worldRoot == null ? null : worldRoot.resolve("data").resolve(PENDING_RECLAIM_FILE);
+            if (reclaimStorePath != null) {
+                loadPersistedReclaimsLocked();
+            }
+        }
+    }
+
+    private void loadPersistedReclaimsLocked() {
+        java.nio.file.Path path = reclaimStorePath;
+        if (path == null) return;
+        var loaded = com.habitrain.core.persist.AtomicJsonFiles.readJsonValidated(
+                path, com.google.gson.JsonObject.class, RECLAIM_GSON, TaskManager::validateReclaimRoot);
+        if (!loaded.ok() || loaded.value() == null) return;
+        com.google.gson.JsonObject players = loaded.value().getAsJsonObject("players");
+        int count = 0;
+        for (var entry : players.entrySet()) {
+            UUID playerId;
+            try {
+                playerId = UUID.fromString(entry.getKey());
+            } catch (IllegalArgumentException ignored) {
+                continue;
+            }
+            if (!entry.getValue().isJsonArray()) continue;
+            Queue<PendingReclaim> queue = pendingReclaim.computeIfAbsent(playerId, k -> new ConcurrentLinkedQueue<>());
+            for (var el : entry.getValue().getAsJsonArray()) {
+                if (!el.isJsonObject()) continue;
+                var obj = el.getAsJsonObject();
+                String fullId = obj.has("fullId") ? obj.get("fullId").getAsString() : "";
+                String instStr = obj.has("instanceId") ? obj.get("instanceId").getAsString() : "";
+                if (fullId.isBlank() || instStr.isBlank()) continue;
+                UUID instanceId;
+                try {
+                    instanceId = UUID.fromString(instStr);
+                } catch (IllegalArgumentException ignored) {
+                    continue;
+                }
+                if (addPendingEntryIfAbsent(queue, new PendingReclaim(fullId, instanceId, null))) {
+                    count++;
+                }
+            }
+            if (queue.isEmpty()) pendingReclaim.remove(playerId, queue);
+        }
+        if (count > 0) {
+            LOGGER.info("[TaskManager] loaded {} persisted pending offline task reclaim(s)", count);
+        }
+    }
+
+    private static void validateReclaimRoot(com.google.gson.JsonObject root) {
+        if (root == null || !root.has("players") || !root.get("players").isJsonObject()) {
+            throw new IllegalArgumentException("Invalid pending task reclaim schema");
+        }
+    }
+
+    private void savePersistedReclaimsLocked() {
+        java.nio.file.Path path = reclaimStorePath;
+        if (path == null) return;
+        com.google.gson.JsonObject root = new com.google.gson.JsonObject();
+        root.addProperty("schema", 1);
+        com.google.gson.JsonObject players = new com.google.gson.JsonObject();
+        for (var entry : pendingReclaim.entrySet()) {
+            Queue<PendingReclaim> q = entry.getValue();
+            if (q == null || q.isEmpty()) continue;
+            com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+            for (PendingReclaim item : q) {
+                if (item == null || item.fullId() == null || item.instanceId() == null) continue;
+                com.google.gson.JsonObject obj = new com.google.gson.JsonObject();
+                obj.addProperty("fullId", item.fullId());
+                obj.addProperty("instanceId", item.instanceId().toString());
+                arr.add(obj);
+            }
+            if (!arr.isEmpty()) {
+                players.add(entry.getKey().toString(), arr);
+            }
+        }
+        root.add("players", players);
+        com.habitrain.core.persist.AtomicJsonFiles.writeJson(path, root, RECLAIM_GSON, true);
+    }
+
+    private static boolean addPendingEntryIfAbsent(Queue<PendingReclaim> queue, PendingReclaim candidate) {
+        for (PendingReclaim existing : queue) {
+            if (existing.fullId().equals(candidate.fullId()) && existing.instanceId().equals(candidate.instanceId())) {
+                return false;
+            }
+        }
+        while (queue.size() >= MAX_PENDING_RECLAIM_PER_PLAYER) {
+            queue.poll();
+        }
+        queue.add(candidate);
+        return true;
+    }
 
     public static TaskManager getInstance() {
         if (INSTANCE == null) {
@@ -118,23 +217,19 @@ public class TaskManager {
     private static final int MAX_PENDING_RECLAIM_PER_PLAYER = 8;
 
     private void enqueuePendingReclaim(UUID playerId, TaskInstance task) {
-        if (pendingReclaim.size() >= MAX_PENDING_RECLAIM_PLAYERS && !pendingReclaim.containsKey(playerId)) {
-            Iterator<UUID> it = pendingReclaim.keySet().iterator();
-            if (it.hasNext()) {
-                pendingReclaim.remove(it.next());
+        if (playerId == null || task == null) return;
+        synchronized (reclaimStoreLock) {
+            if (pendingReclaim.size() >= MAX_PENDING_RECLAIM_PLAYERS && !pendingReclaim.containsKey(playerId)) {
+                Iterator<UUID> it = pendingReclaim.keySet().iterator();
+                if (it.hasNext()) {
+                    pendingReclaim.remove(it.next());
+                }
+            }
+            Queue<PendingReclaim> queue = pendingReclaim.computeIfAbsent(playerId, k -> new ConcurrentLinkedQueue<>());
+            if (addPendingEntryIfAbsent(queue, new PendingReclaim(task.getFullId(), task.getInstanceId(), task))) {
+                savePersistedReclaimsLocked();
             }
         }
-        Queue<PendingReclaim> queue = pendingReclaim.computeIfAbsent(playerId, k -> new ConcurrentLinkedQueue<>());
-        String fullId = task.getFullId();
-        for (PendingReclaim existing : queue) {
-            if (existing.task().getFullId().equals(fullId)) {
-                return;
-            }
-        }
-        while (queue.size() >= MAX_PENDING_RECLAIM_PER_PLAYER) {
-            queue.poll();
-        }
-        queue.add(new PendingReclaim(task));
     }
 
     /**
@@ -164,10 +259,16 @@ public class TaskManager {
         dlcTaskCounts.clear();
     }
 
-    /** Stop-server / world-swap: clear active tasks and offline reclaim backlog. */
+    /** Stop-server / world-swap: flush pending reclaims to disk first, then clear in-memory runtime state. */
     public void clearAll() {
         clearAllActiveTasks();
-        pendingReclaim.clear();
+        synchronized (reclaimStoreLock) {
+            if (reclaimStorePath != null && !pendingReclaim.isEmpty()) {
+                savePersistedReclaimsLocked();
+            }
+            pendingReclaim.clear();
+            reclaimStorePath = null;
+        }
     }
 
     /**
@@ -212,14 +313,47 @@ public class TaskManager {
         }
     }
 
-    /** JOIN：回收局终时玩家不在线而未能扫描的任务道具。 */
+    /** JOIN：回收局终时玩家不在线而未能扫描的任务道具（跨服务器重启仍保留未完成任务的回收记录）。 */
     public void flushPendingReclaim(Player player) {
         if (player == null) return;
-        Queue<PendingReclaim> pending = pendingReclaim.remove(player.getUUID());
-        if (pending == null || pending.isEmpty()) return;
-        PendingReclaim entry;
-        while ((entry = pending.poll()) != null) {
-            cancelTrackedTask(player, entry.task());
+        UUID playerId = player.getUUID();
+        List<PendingReclaim> snapshot;
+        synchronized (reclaimStoreLock) {
+            Queue<PendingReclaim> pending = pendingReclaim.get(playerId);
+            if (pending == null || pending.isEmpty()) return;
+            snapshot = new ArrayList<>(pending);
+        }
+        List<PendingReclaim> completed = new ArrayList<>(snapshot.size());
+        for (PendingReclaim entry : snapshot) {
+            try {
+                if (entry.liveTask() != null) {
+                    cancelTrackedTask(player, entry.liveTask());
+                } else {
+                    reclaimPersistedTask(player, entry.fullId(), entry.instanceId());
+                }
+                completed.add(entry);
+            } catch (Throwable t) {
+                LOGGER.error("Pending offline task reclaim failed for {} ({})", entry.fullId(), entry.instanceId(), t);
+            }
+        }
+        if (!completed.isEmpty()) {
+            synchronized (reclaimStoreLock) {
+                Queue<PendingReclaim> queue = pendingReclaim.get(playerId);
+                if (queue != null) {
+                    queue.removeAll(completed);
+                    if (queue.isEmpty()) {
+                        pendingReclaim.remove(playerId, queue);
+                    }
+                }
+                savePersistedReclaimsLocked();
+            }
+        }
+    }
+
+    private void reclaimPersistedTask(Player player, String fullId, UUID instanceId) {
+        ItemReclaimHelper.reclaim(player, fullId, instanceId);
+        if (player instanceof ServerPlayer sp) {
+            syncActiveTask(sp);
         }
     }
 

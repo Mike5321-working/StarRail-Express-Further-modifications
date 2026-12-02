@@ -60,6 +60,15 @@ public final class RoleBaselineStore {
             return;
         }
         captureRelation(self);
+        for (SRERole existing : self.occupationRoles) {
+            if (existing != null) captureRelation(existing);
+        }
+        for (SRERole existing : self.opposingRoles) {
+            if (existing != null) captureRelation(existing);
+        }
+        for (SRERole existing : self.relatedRoles) {
+            if (existing != null) captureRelation(existing);
+        }
         if (resolve == null) {
             return;
         }

@@ -42,7 +42,9 @@ public class TaskEditScreen extends Screen {
 
     private TaskColorPicker colorPicker;
     private TaskMapFilterEditor mapEditor;
+    private final ConfigUpdateContext.Session updateSession;
     private final TaskSaveController saveController;
+    private final ClientEditorSaveFlow saveFlow = new ClientEditorSaveFlow();
 
     public TaskEditScreen(Screen parent, TaskDefinition def, TaskConfigEntry cfg,
                               TaskCategory category, String modeDisplayName, int modeAccentColor) {
@@ -53,8 +55,9 @@ public class TaskEditScreen extends Screen {
         this.category = category;
         this.modeDisplayName = modeDisplayName;
         this.modeAccentColor = modeAccentColor;
-        this.remoteEditable = MenuPermissions.canEditRemoteConfigs();
-        this.saveController = new TaskSaveController(def, cfg, remoteEditable);
+        this.updateSession = parent instanceof ConfigMenuScreen menu ? menu.updateSession() : ConfigUpdateContext.current();
+        this.remoteEditable = MenuPermissions.canEditRemoteConfigs(updateSession.scope());
+        this.saveController = new TaskSaveController(def, cfg, remoteEditable, updateSession);
     }
 
     @Override
@@ -62,6 +65,7 @@ public class TaskEditScreen extends Screen {
         String[] draft = goldField == null ? null : new String[] {goldField.getValue(), emotionField.getValue(),
                 weightField.getValue(), mapEditor.mapField.getValue()};
         super.init();
+        ConfigUpdateContext.activate(updateSession);
         ConfigManager.getInstance().beginClientEditing();
         Font f = font;
 
@@ -120,9 +124,13 @@ public class TaskEditScreen extends Screen {
                 MenuPermissions.showDeniedMessage();
                 return;
             }
-            if (saveController.syncAndSave(goldField, emotionField, weightField, mapEditor.mapField)) {
-                Minecraft.getInstance().setScreen(parent);
-            }
+            var connection = Minecraft.getInstance().getConnection();
+            saveFlow.saveAndClose(
+                    () -> saveController.syncAndSaveResult(goldField, emotionField, weightField, mapEditor.mapField),
+                    com.habitrain.core.client.config.ClientConfigSubmission::onCompletion,
+                    () -> Minecraft.getInstance().screen == this && Minecraft.getInstance().getConnection() == connection,
+                    () -> Minecraft.getInstance().setScreen(parent),
+                    null);
         }).bounds(centerX - 58, btnY, 100, 20).build();
         addRenderableWidget(saveReturnBtn);
 
@@ -156,6 +164,7 @@ public class TaskEditScreen extends Screen {
 
     @Override
     public void removed() {
+        saveFlow.invalidate();
         ConfigManager.getInstance().endClientEditing();
         super.removed();
     }

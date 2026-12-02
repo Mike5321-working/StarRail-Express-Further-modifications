@@ -71,13 +71,21 @@ public final class C2SReceiverRegistrar {
                     if (player == null || payload == null) return;
                     ConfigSubmissionService.handle(context.server(), player, payload.getConfigJson());
                 }));
-        // C2S 地图介绍预览图：属于背包地图投票权限边界，要求 OP2。
+        // C2S 地图介绍预览图：属于背包地图投票权限边界，要求 OP2 且未被菜单门控拦截。
         ServerPlayNetworking.registerGlobalReceiver(MapVotePreviewUploadPayload.TYPE, (payload, context) -> {
             runOnServer(context.server(), () -> {
                 ServerPlayer player = context.player();
                 if (player == null || payload == null) return;
                 if (!C2SRateLimiter.tryAcquire(player.getUUID(), "preview_upload", 2000)) {
-                    player.sendSystemMessage(Component.literal("§c预览图上传过快，请稍后再试"));
+                    String msg = "预览图上传过快，请稍后再试";
+                    player.sendSystemMessage(Component.literal("§c" + msg));
+                    PreviewUploadService.sendResult(player, payload.requestId(), payload.mapId(), false, msg);
+                    return;
+                }
+                if (com.habitrain.core.api.menu.MenuGateApi.isBlocked(player, context.server())) {
+                    String msg = "预览图上传失败：当前账号未在菜单门控允许列表中";
+                    player.sendSystemMessage(Component.literal("§c" + msg));
+                    PreviewUploadService.sendResult(player, payload.requestId(), payload.mapId(), false, msg);
                     return;
                 }
                 var configMaps = ConfigManager.getInstance().getModeMapVoteSettings().maps;
@@ -85,11 +93,15 @@ public final class C2SReceiverRegistrar {
                         ConfigUpdateAccessPolicy.mapPreviewUploadAccess(
                                 player.hasPermissions(2), payload.mapId(), configMaps.keySet());
                 if (access == ConfigUpdateAccessPolicy.MapPreviewUploadAccess.OP2_REQUIRED) {
-                    player.sendSystemMessage(Component.literal("§c预览图上传失败：需要 OP2 权限"));
+                    String msg = "预览图上传失败：需要 OP2 权限";
+                    player.sendSystemMessage(Component.literal("§c" + msg));
+                    PreviewUploadService.sendResult(player, payload.requestId(), payload.mapId(), false, msg);
                     return;
                 }
                 if (access == ConfigUpdateAccessPolicy.MapPreviewUploadAccess.MAP_NOT_CONFIGURED) {
-                    player.sendSystemMessage(Component.literal("§c预览图上传失败：地图不在服务器配置列表中"));
+                    String msg = "预览图上传失败：地图不在服务器配置列表中";
+                    player.sendSystemMessage(Component.literal("§c" + msg));
+                    PreviewUploadService.sendResult(player, payload.requestId(), payload.mapId(), false, msg);
                     return;
                 }
                 PreviewUploadService.enqueue(context.server(), player, payload);

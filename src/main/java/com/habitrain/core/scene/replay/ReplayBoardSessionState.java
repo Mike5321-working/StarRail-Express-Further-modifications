@@ -120,36 +120,38 @@ public record ReplayBoardSessionState(
         double maxTick = Math.max(0, durationTicks);
         double cur = currentReplayTick(nowGameTick, 0.0f, durationTicks);
         int nextRev = revision + 1;
+        long nextAnchor = preparing ? anchorGameTick : nowGameTick;
         return switch (action) {
             case PLAY -> {
                 // Pressing Play while sitting at the end restarts from 0; otherwise resumes from cur.
+                // While preparing, update pending playback flag without prematurely ending the sync barrier.
                 double resumeAt = cur >= maxTick - 1e-4 && maxTick > 0 ? 0.0 : cur;
-                yield new ReplayBoardSessionState(roundId, shared, false, nowGameTick, resumeAt,
+                yield new ReplayBoardSessionState(roundId, shared, preparing, nextAnchor, resumeAt,
                         speed, false, followPlayerUuid, killCloseupEnabled, roofCutaway, false, nextRev);
             }
-            case PAUSE -> new ReplayBoardSessionState(roundId, shared, false, nowGameTick, cur,
+            case PAUSE -> new ReplayBoardSessionState(roundId, shared, preparing, nextAnchor, cur,
                     speed, true, followPlayerUuid, killCloseupEnabled, roofCutaway, false, nextRev);
             case TOGGLE_PAUSE -> {
                 if (paused) {
                     double resumeAt = cur >= maxTick - 1e-4 && maxTick > 0 ? 0.0 : cur;
-                    yield new ReplayBoardSessionState(roundId, shared, false, nowGameTick, resumeAt,
+                    yield new ReplayBoardSessionState(roundId, shared, preparing, nextAnchor, resumeAt,
                             speed, false, followPlayerUuid, killCloseupEnabled, roofCutaway, false, nextRev);
                 }
-                yield new ReplayBoardSessionState(roundId, shared, false, nowGameTick, cur,
+                yield new ReplayBoardSessionState(roundId, shared, preparing, nextAnchor, cur,
                         speed, true, followPlayerUuid, killCloseupEnabled, roofCutaway, false, nextRev);
             }
             case SEEK -> {
                 double target = Double.isFinite(seekOrStepTick) ? Math.clamp(seekOrStepTick, 0.0, maxTick) : cur;
-                yield new ReplayBoardSessionState(roundId, shared, false, nowGameTick, target,
+                yield new ReplayBoardSessionState(roundId, shared, preparing, nextAnchor, target,
                         speed, paused, followPlayerUuid, killCloseupEnabled, roofCutaway, false, nextRev);
             }
             case STEP -> {
                 double delta = Double.isFinite(seekOrStepTick) ? seekOrStepTick : 0.0;
                 double target = Math.clamp(cur + delta, 0.0, maxTick);
-                yield new ReplayBoardSessionState(roundId, shared, false, nowGameTick, target,
+                yield new ReplayBoardSessionState(roundId, shared, preparing, nextAnchor, target,
                         speed, paused, followPlayerUuid, killCloseupEnabled, roofCutaway, false, nextRev);
             }
-            case SET_SPEED -> new ReplayBoardSessionState(roundId, shared, false, nowGameTick, cur,
+            case SET_SPEED -> new ReplayBoardSessionState(roundId, shared, preparing, nextAnchor, cur,
                     sanitizeSpeed(requestedSpeed), paused, followPlayerUuid, killCloseupEnabled, roofCutaway, false, nextRev);
             case SET_FOLLOW -> new ReplayBoardSessionState(roundId, shared, preparing, anchorGameTick, anchorReplayTick,
                     speed, paused, requestedFollow, killCloseupEnabled, roofCutaway, false, nextRev);

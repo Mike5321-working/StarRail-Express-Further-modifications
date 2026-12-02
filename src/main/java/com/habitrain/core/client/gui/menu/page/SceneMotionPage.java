@@ -113,6 +113,7 @@ public class SceneMotionPage implements ConfigPage {
     private SceneBounds currentSessionBounds = SceneBounds.EMPTY;
     private int renderedContentHeight = 780;
     private final List<TooltipTarget> tooltipTargets = new ArrayList<>();
+    private final SceneBuildDispatchCoordinator buildCoordinator = new SceneBuildDispatchCoordinator();
 
     private HitBox jumpRuntimeMapHit = HitBox.EMPTY;
     private HitBox addMapHit = HitBox.EMPTY;
@@ -503,7 +504,8 @@ public class SceneMotionPage implements ConfigPage {
     }
 
     private void syncToolSelection(String mapKey, String backgroundId) {
-        com.habitrain.core.client.gui.menu.ConfigUpdateContext.setCurrentSceneMapKey(mapKey);
+        buildCoordinator.invalidatePending();
+        root.setSceneMapKey(mapKey);
         String bgName = SceneBackgroundKey.DEFAULT_ID.equals(backgroundId)
                 ? tr("screen.habitrain_core.scene_motion.background_default")
                 : editorState.backgroundNames().getOrDefault(mapKey, new LinkedHashMap<>()).getOrDefault(backgroundId, backgroundId);
@@ -733,11 +735,8 @@ public class SceneMotionPage implements ConfigPage {
 
         d.setPhaseOffsetBlocks(SceneMotionFieldParser.parseDouble(phaseOffsetField.getValue(), 0.0));
 
-        SceneProfileValidator.LoopDistanceValidation loopValidation = loopDistanceValidation();
-        if (loopValidation.isValid()) {
-            d.setLoop(new SceneLoopSettings(loopState, loopDistanceMode,
-                    loopValidation.value(), d.getLoop().getCopies()));
-        }
+        d.setLoop(SceneMotionEditorState.resolveLoopSettings(
+                loopState, loopDistanceMode, loopDistField.getValue(), d.getLoop()));
 
         d.setMotionMode(motionMode);
         SceneOrbitSettings orbit = d.getOrbit();
@@ -1030,7 +1029,10 @@ public class SceneMotionPage implements ConfigPage {
         if (motionMode == SceneMotionMode.ORBIT) {
             return isOrbitValid();
         }
-        return loopDistanceValidation().isValid();
+        if (!widgetsInitialized || loopDistField == null) {
+            return true;
+        }
+        return SceneMotionEditorState.isLinearLoopSaveAllowed(loopState, loopDistanceMode, loopDistField.getValue());
     }
 
     @Override
@@ -1547,7 +1549,8 @@ public class SceneMotionPage implements ConfigPage {
                     loopKeyboardFocus == 2, mx, my);
             sy += ROW_HEIGHT;
             SceneProfileValidator.LoopDistanceValidation loopValidation = loopDistanceValidation();
-            if (!loopValidation.isValid()) {
+            if (SceneMotionEditorState.requiresCustomLoopDistance(motionMode, loopState, loopDistanceMode)
+                    && !loopValidation.isValid()) {
                 sy += drawWrapped(g, Component.translatable(SceneMotionFieldParser.loopDistanceErrorKey(loopValidation.error()),
                                 SceneMotionFieldParser.format(SceneLoopSettings.MIN_DISTANCE), SceneMotionFieldParser.format(SceneLoopSettings.MAX_DISTANCE)),
                         innerX + 4, sy, innerWidth - 8, MenuTheme.DANGER) + 2;
@@ -2586,6 +2589,15 @@ public class SceneMotionPage implements ConfigPage {
         }
     }
 
+    private SceneBuildDispatchCoordinator.Target currentBuildTarget() {
+        var mc = Minecraft.getInstance();
+        var conn = mc.getConnection();
+        if (conn == null || !conn.getConnection().isConnected() || mc.screen != root) {
+            return new SceneBuildDispatchCoordinator.Target(null, selectedMapKey, selectedBackgroundId, currentAssetKey());
+        }
+        return new SceneBuildDispatchCoordinator.Target(conn, selectedMapKey, selectedBackgroundId, currentAssetKey());
+    }
+
     private void requestBuildAsset() {
         if (!isSaveAllowed()) {
             showClientMessage(motionMode == SceneMotionMode.ORBIT
@@ -2595,14 +2607,27 @@ public class SceneMotionPage implements ConfigPage {
         }
         flushPending();
         save();
-        // 先触发配置保存/C2S，再发送构建请求；同一连接按发送顺序处理，服务端只读权威配置。
-        root.saveConfigNow();
-        if (ClientPlayNetworking.canSend(SceneAssetBuildRequestC2S.TYPE)) {
-            ClientPlayNetworking.send(new SceneAssetBuildRequestC2S(currentAssetKey(), true));
-            var player = Minecraft.getInstance().player;
-            if (player != null) player.displayClientMessage(Component.translatable(
-                    "screen.habitrain_core.scene_motion.message_build_requested"), true);
+        SceneBuildDispatchCoordinator.Target expected = currentBuildTarget();
+        if (expected.connection() == null) {
+            root.saveConfigNow();
+            return;
         }
+        // Only dispatch SceneAssetBuildRequestC2S AFTER THIS config save is confirmed by the server
+        // (or immediately when already unchanged/saved locally) AND connection/map/background still match.
+        buildCoordinator.saveAndDispatchBuild(
+                expected,
+                this::currentBuildTarget,
+                root::saveConfigNow,
+                com.habitrain.core.client.config.ClientConfigSubmission::onCompletion,
+                assetKey -> {
+                    if (ClientPlayNetworking.canSend(SceneAssetBuildRequestC2S.TYPE)) {
+                        ClientPlayNetworking.send(new SceneAssetBuildRequestC2S(assetKey, true));
+                        var player = Minecraft.getInstance().player;
+                        if (player != null) player.displayClientMessage(Component.translatable(
+                                "screen.habitrain_core.scene_motion.message_build_requested"), true);
+                    }
+                }
+        );
     }
 
     @Override

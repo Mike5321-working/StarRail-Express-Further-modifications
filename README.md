@@ -90,10 +90,10 @@ HabiTrain Core 是面向 Minecraft 1.21.1 / Fabric 的《星穹列车》（StarR
 
 ```text
 star_rail_express-4.3.0.jar
-081d4598a675be74a1351ad4c68602c1f80936f32f87352eee52c418e6906b21
+6328fae523df02b70c6913768cb89bf380eaeb4ff0fb52de860954fabef1b4f8
 
 star_rail_express-4.3.0-dev.jar
-24ad766930a190d00b2e1fbd6703d4b72b96f9f9083935d1829b5e694c4498b6
+1663a7ae2fba0f34be64b69a5f953e11079de1f4fe5f47c74d01570d7c2c8ea5
 ```
 
 在仓库根目录执行以下命令可校验成品：

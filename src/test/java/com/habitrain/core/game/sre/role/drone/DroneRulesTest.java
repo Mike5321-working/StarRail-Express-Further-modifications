@@ -117,6 +117,39 @@ class DroneRulesTest {
     }
 
     @Test
+    void magneticBatterySwapOnlyConsumesAtCommitAndNeverOnAbort() {
+        int spares = 1;
+        int battery = 500;
+
+        // Starting a swap verifies preconditions without deducting any spare battery yet
+        assertTrue(DroneRules.canStartMagneticBatterySwap(battery, spares, true));
+        assertFalse(DroneRules.canStartMagneticBatterySwap(DroneRules.MAX_BATTERY, spares, true));
+        assertFalse(DroneRules.canStartMagneticBatterySwap(battery, 0, true));
+        assertFalse(DroneRules.canStartMagneticBatterySwap(battery, spares, false));
+
+        // Mid-swap ticks continue while in range and holding a spare battery
+        assertEquals(DroneRules.MagneticSwapStep.CONTINUE,
+                DroneRules.stepMagneticBatterySwap(10, true, spares));
+
+        // Moving out of range (or meeting stow / disconnect before commit) aborts with 0 batteries consumed
+        assertEquals(DroneRules.MagneticSwapStep.ABORTED,
+                DroneRules.stepMagneticBatterySwap(5, false, spares));
+        assertEquals(1, spares);
+
+        // Losing spare battery before final tick aborts cleanly even at remainingTicks == 0
+        assertEquals(DroneRules.MagneticSwapStep.ABORTED,
+                DroneRules.stepMagneticBatterySwap(0, true, 0));
+
+        // Only completing final tick while in range with battery commits atomically
+        assertEquals(DroneRules.MagneticSwapStep.COMMITTED,
+                DroneRules.stepMagneticBatterySwap(0, true, spares));
+        DroneRules.BatterySwapResult committed = DroneRules.applyBatterySwap(battery, spares);
+        assertTrue(committed.success());
+        assertEquals(DroneRules.MAX_BATTERY, committed.nextBattery());
+        assertEquals(0, committed.remainingSpareBatteries());
+    }
+
+    @Test
     void pulseScanRequiresAboveLowBatteryThresholdAndNoCooldown() {
         assertEquals(800, DroneRules.PULSE_SCAN_COST);
         assertEquals(25.0D, DroneRules.PULSE_SCAN_RADIUS, 1.0E-6D);

@@ -63,6 +63,8 @@ public final class SceneAssetWritePipeline {
         DUPLICATE,
         /** 偏移跳过了缺口：调用方应重新请求缺失偏移。 */
         GAP,
+        /** 写盘队列已满（背压）：调用方暂缓补窗，待写盘进度释放容量后继续，不消耗重试额度。 */
+        BACKPRESSURE,
         /** 越界或状态不一致：调用方按可重试错误处理。 */
         CONFLICT,
         /** 该 hash 没有活跃槽位（已退役、已作废或身份不符）。 */
@@ -128,16 +130,47 @@ public final class SceneAssetWritePipeline {
     private final AssetTransferRegistry registry;
     private final Events events;
     private final LongSupplier clockMillis;
+    private final int maxPendingWrites;
 
     public SceneAssetWritePipeline(Executor executor, ScenePartFile.Factory fileFactory,
                                    ScenePartialStore partialStore, AssetTransferRegistry registry,
                                    Events events, LongSupplier clockMillis) {
+        this(executor, fileFactory, partialStore, registry, events, clockMillis, MAX_PENDING_WRITES);
+    }
+
+    SceneAssetWritePipeline(Executor executor, ScenePartFile.Factory fileFactory,
+                            ScenePartialStore partialStore, AssetTransferRegistry registry,
+                            Events events, LongSupplier clockMillis, int maxPendingWrites) {
         this.executor = executor;
         this.fileFactory = fileFactory != null ? fileFactory : RandomAccessPartFile::new;
         this.partialStore = partialStore;
         this.registry = registry;
         this.events = events;
         this.clockMillis = clockMillis;
+        this.maxPendingWrites = Math.max(1, maxPendingWrites);
+    }
+
+    /** Remaining write queue slots for {@code entry}; bounds download window refill against disk backpressure. */
+    public int remainingWriteCapacity(AssetTransferRegistry.AssetEntry entry) {
+        if (entry == null) return 0;
+        Slot slot = slots.get(entry.sha256());
+        if (slot == null || slot.entry != entry || slot.superseded || slot.detached) return 0;
+        synchronized (slot.lock) {
+            return Math.max(0, maxPendingWrites - slot.pendingWrites);
+        }
+    }
+
+    public int pendingWrites(AssetTransferRegistry.AssetEntry entry) {
+        if (entry == null) return 0;
+        Slot slot = slots.get(entry.sha256());
+        if (slot == null || slot.entry != entry || slot.superseded || slot.detached) return 0;
+        synchronized (slot.lock) {
+            return slot.pendingWrites;
+        }
+    }
+
+    public int maxPendingWrites() {
+        return maxPendingWrites;
     }
 
     /**
@@ -193,7 +226,7 @@ public final class SceneAssetWritePipeline {
             if (offset < slot.acceptedOffset) return Offer.DUPLICATE;
             if (offset > slot.acceptedOffset) return Offer.GAP;
             if (offset + data.length > slot.totalSize) return Offer.CONFLICT;
-            if (slot.pendingWrites >= MAX_PENDING_WRITES) return Offer.CONFLICT;
+            if (slot.pendingWrites >= maxPendingWrites) return Offer.BACKPRESSURE;
             slot.acceptedOffset = offset + data.length;
             slot.pendingWrites++;
             acceptedThrough = slot.acceptedOffset;

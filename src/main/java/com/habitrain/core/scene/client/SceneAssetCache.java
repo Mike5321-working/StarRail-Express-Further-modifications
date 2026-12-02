@@ -184,6 +184,7 @@ public final class SceneAssetCache {
                 () -> transferWindowChunks,
                 SceneClientPerformanceRules.RETRY_BACKOFF_BASE_MS,
                 SceneClientPerformanceRules.RETRY_BACKOFF_MAX_MS);
+        this.queue.setWriteCapacity(this.writePipeline::remainingWriteCapacity);
         // 构造期只做 mkdirs：扫描与清理必须离开客户端线程。
         IO_EXECUTOR.execute(this::runStartupMaintenance);
     }
@@ -210,6 +211,8 @@ public final class SceneAssetCache {
         cacheIndex.loadIfNeeded();
         // 清理旧版 .download.* 崩溃残留、无元数据的孤儿、过期项与超配额项。
         partialStore.sweep(System.currentTimeMillis(), partialCacheQuotaBytes, partialExpiryMillis);
+        // 同时结算既有成品目录的磁盘配额，避免重启或预置导入后成品长期超出配额。
+        enforceCacheLimit(null);
     }
 
     /**
@@ -574,6 +577,7 @@ public final class SceneAssetCache {
             }
             long now = System.currentTimeMillis();
             cacheIndex.touch(entry.sha256(), now);
+            cacheIndex.touch(patchTarget.target().sha256(), now);
             // 底是本地的整份资产：给它记一次热度，别让它在下一次淘汰里先走。
             cacheIndex.touch(patchTarget.baseSha256(), now);
             enforceCacheLimit(patchTarget.target().sha256());
@@ -684,11 +688,8 @@ public final class SceneAssetCache {
                 return false;
             }
             Path target = assetFile(entry.sha256()).toPath();
-            Files.createDirectories(target.getParent());
-            Files.copy(seed.toPath(), target, StandardCopyOption.REPLACE_EXISTING);
-            long now = System.currentTimeMillis();
-            target.toFile().setLastModified(now);
-            cacheIndex.touch(entry.sha256(), now);
+            admitVerifiedSeedFile(seed.toPath(), target, entry.sha256(), cacheIndex,
+                    () -> enforceCacheLimit(entry.sha256()));
             LOGGER.info("场景资产命中整合包预置目录，无需联网: hash={}", shortHash(entry.sha256()));
             onClientThread(() -> {
                 if (!isLive(entry)) return;
@@ -700,6 +701,16 @@ public final class SceneAssetCache {
             LOGGER.warn("从预置目录导入场景资产失败，改为联网下载: " + shortHash(entry.sha256()), e);
             return false;
         }
+    }
+
+    /**
+     * Copies a verified seed file into the finished cache atomically (leaving the original seed
+     * untouched), records usage heat, and runs the same disk-quota enforcement path as network
+     * downloads while protecting {@code sha256}.
+     */
+    static void admitVerifiedSeedFile(Path seedFile, Path finishedTarget, String sha256,
+                                      SceneCacheIndex index, Runnable enforceQuota) throws IOException {
+        SceneFinishedCachePolicy.admitVerifiedSeedFile(seedFile, finishedTarget, sha256, index, enforceQuota);
     }
 
     /** 可否续传的判定结果。{@code seed} 为 null 表示"校验通过但无法继续写检查点"。 */
@@ -891,6 +902,11 @@ public final class SceneAssetCache {
                         shortHash(chunk.sha256()), chunk.chunkOffset());
                 requestRetryOrFail(entry, "分片缺口");
             }
+            case BACKPRESSURE -> {
+                LOGGER.debug("场景写盘队列背压，暂停补窗等待落盘释放容量: hash={}, offset={}",
+                        shortHash(chunk.sha256()), chunk.chunkOffset());
+                queue.onWriteBackpressure(entry, chunk.chunkOffset());
+            }
             case CONFLICT -> {
                 LOGGER.warn("场景分片状态不一致，重试该片: hash={}, offset={}",
                         shortHash(chunk.sha256()), chunk.chunkOffset());
@@ -937,10 +953,11 @@ public final class SceneAssetCache {
     private final class PipelineEvents implements SceneAssetWritePipeline.Events {
         @Override
         public void onCommitted(AssetTransferRegistry.AssetEntry entry, long committedBytes) {
-            // 下一片请求现在由「接收」而不是「落盘」驱动（见 acceptChunk），因此这里
-            // 不再需要每 64 KiB 一次客户端线程跳转——那正是加载期吞吐被钉在约 3.8 MiB/s
-            // 的原因。落盘进度只留给诊断。
-            queue.onBytesCommitted(entry, committedBytes);
+            // 下一片请求正常由「接收」驱动，不产生额外客户端线程跳转；仅当因写盘满而背压时，
+            // 释放容量后回到客户端线程恢复补窗。
+            if (queue.onBytesCommitted(entry, committedBytes)) {
+                onClientThread(queue::pump);
+            }
         }
 
         @Override
@@ -1254,17 +1271,14 @@ public final class SceneAssetCache {
         // 正在被应用的补丁的底：删了它，那枚补丁立刻变成废纸，还得再下一次整份。
         protectedHashes.addAll(pinnedHashes);
 
-        List<File> candidates = new ArrayList<>(Arrays.asList(files));
-        candidates.sort(Comparator.comparingLong(file -> cacheIndex.lastUsed(hashOf(file), file.lastModified())));
-        for (File file : candidates) {
-            if (total <= quota) break;
-            if (protectedHashes.contains(hashOf(file))) continue;
-            long size = file.length();
-            if (file.delete()) {
-                total -= size;
-            }
-        }
-        return total;
+        return evictFilesUntilUnderQuota(files, total, quota, protectedHashes, cacheIndex);
+    }
+
+    /** Shared deterministic disk-quota eviction helper (also used by unit tests). */
+    static long evictFilesUntilUnderQuota(File[] files, long total, long quota,
+                                          Set<String> protectedHashes, SceneCacheIndex index) {
+        return SceneFinishedCachePolicy.evictFilesUntilUnderQuota(
+                files, total, quota, protectedHashes, index, SceneAssetCache::hashOf);
     }
 
     private static Set<String> liveHashes(File[] files) {

@@ -89,6 +89,10 @@ public class NetworkReceiverRegistrar {
         ClientPlayNetworking.registerGlobalReceiver(com.habitrain.core.network.replay.ReplayPackets.ExportMatchS2C.TYPE,
                 (packet, context) -> executeIfConnected(context, () ->
                         com.habitrain.core.scene.client.replay.ReplayExportClient.matchNotice(context.client(), packet)));
+        ClientPlayNetworking.registerGlobalReceiver(
+                com.habitrain.core.network.TemperanceStateSyncPayload.TYPE,
+                (payload, context) -> executeIfConnected(context, () ->
+                        com.habitrain.core.game.sre.modifier.virtue.TemperancePurchaseState.replaceClientState(payload.lastPrices())));
         // 1) 接收服务端任务配置同步
         ClientPlayNetworking.registerGlobalReceiver(TaskConfigPayload.TYPE, (payload, context) -> {
             executeIfConnected(context, () -> {
@@ -204,6 +208,14 @@ public class NetworkReceiverRegistrar {
                     OptionVoteState.applyProfiles(payload);
                     com.habitrain.core.client.cache.ClientMapIntroCache.applyProfiles(payload);
                 }));
+
+        // 14c) 地图预览上传确认 S2C 接收器（按请求 ID 关联，仅匹配当前连接世代）
+        ClientPlayNetworking.registerGlobalReceiver(
+                com.habitrain.core.network.MapVotePreviewUploadResultPayload.TYPE, (payload, ctx) ->
+                        executeIfConnected(ctx, () ->
+                                com.habitrain.core.client.config.ClientPreviewUploadCoordinator.getInstance()
+                                        .onResult(payload.requestId(), payload.mapId(),
+                                                payload.success(), payload.message())));
 
         // 15) 开局加载进度 — 始终写入 Session（hide 后进度不断档），屏打开时同步 UI
         ClientPlayNetworking.registerGlobalReceiver(MapVoteProgressPayload.TYPE, (payload, ctx) ->

@@ -122,9 +122,11 @@ public final class MenuGateService {
     public static void load() {
         synchronized (LOCK) {
             Path path = file();
-            AtomicJsonFiles.JsonLoad<JsonObject> loaded = AtomicJsonFiles.readJson(path, JsonObject.class, GSON);
+            AtomicJsonFiles.JsonLoad<JsonObject> loaded = AtomicJsonFiles.readJsonValidated(
+                    path, JsonObject.class, GSON, MenuGateService::parseValidated);
             if (loaded.ok()) {
-                applyJson(loaded.value());
+                ParsedGate parsed = parseValidated(loaded.value());
+                applyParsed(parsed);
                 appliedFromDisk = true;
                 if (loaded.usedBackup()) {
                     save();
@@ -361,34 +363,57 @@ public final class MenuGateService {
         return root;
     }
 
-    private static void applyJson(JsonObject root) {
-        ALLOWED.clear();
-        enabled = true;
+    private record ParsedGate(boolean enabled, List<AllowedPlayer> allowed) {}
+
+    private static ParsedGate parseValidated(JsonObject root) {
         if (root == null) {
-            return;
+            throw new IllegalArgumentException("MenuGate JSON root must be an object");
         }
-        if (root.has("enabled") && root.get("enabled").isJsonPrimitive()) {
-            enabled = root.get("enabled").getAsBoolean();
+        if (!root.has("enabled") || !root.get("enabled").isJsonPrimitive()
+                || !root.get("enabled").getAsJsonPrimitive().isBoolean()) {
+            throw new IllegalArgumentException("MenuGate 'enabled' must be a JSON boolean");
         }
-        if (root.has("allowed") && root.get("allowed").isJsonArray()) {
-            JsonArray arr = root.getAsJsonArray("allowed");
-            for (var el : arr) {
-                if (el == null || !el.isJsonObject()) continue;
-                JsonObject o = el.getAsJsonObject();
-                String name = o.has("name") && o.get("name").isJsonPrimitive()
-                        ? o.get("name").getAsString() : "";
-                String uuid = o.has("uuid") && o.get("uuid").isJsonPrimitive()
-                        ? o.get("uuid").getAsString() : "";
-                UUID parsed = parseUuid(uuid);
-                if (parsed == null) {
-                    LOGGER.warn("忽略无有效 UUID 的门控条目 name={}", name);
-                    continue;
+        boolean parsedEnabled = root.get("enabled").getAsBoolean();
+        if (!root.has("allowed") || !root.get("allowed").isJsonArray()) {
+            throw new IllegalArgumentException("MenuGate 'allowed' must be a JSON array");
+        }
+        JsonArray arr = root.getAsJsonArray("allowed");
+        List<AllowedPlayer> parsedAllowed = new ArrayList<>(arr.size());
+        java.util.Set<String> seenUuids = new java.util.HashSet<>();
+        for (var el : arr) {
+            if (el == null || !el.isJsonObject()) {
+                throw new IllegalArgumentException("MenuGate 'allowed' entry must be a JSON object");
+            }
+            JsonObject o = el.getAsJsonObject();
+            if (!o.has("uuid") || !o.get("uuid").isJsonPrimitive()
+                    || !o.get("uuid").getAsJsonPrimitive().isString()) {
+                throw new IllegalArgumentException("MenuGate 'allowed' entry missing string uuid");
+            }
+            UUID parsedUuid = parseUuid(o.get("uuid").getAsString());
+            if (parsedUuid == null) {
+                throw new IllegalArgumentException("MenuGate 'allowed' entry has invalid uuid");
+            }
+            String name = "";
+            if (o.has("name") && !o.get("name").isJsonNull()) {
+                if (!o.get("name").isJsonPrimitive() || !o.get("name").getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("MenuGate 'allowed' entry 'name' must be a string");
                 }
-                if (name == null || name.isBlank()) {
-                    name = parsed.toString();
-                }
-                ALLOWED.add(new AllowedPlayer(name, parsed.toString()));
+                name = o.get("name").getAsString();
+            }
+            if (name.isBlank()) {
+                name = parsedUuid.toString();
+            }
+            String normalizedUuid = parsedUuid.toString();
+            if (seenUuids.add(normalizedUuid)) {
+                parsedAllowed.add(new AllowedPlayer(name, normalizedUuid));
             }
         }
+        return new ParsedGate(parsedEnabled, parsedAllowed);
+    }
+
+    private static void applyParsed(ParsedGate parsed) {
+        ALLOWED.clear();
+        ALLOWED.addAll(parsed.allowed());
+        enabled = parsed.enabled();
     }
 }

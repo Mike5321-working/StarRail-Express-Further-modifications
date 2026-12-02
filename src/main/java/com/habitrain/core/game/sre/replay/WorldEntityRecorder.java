@@ -18,8 +18,10 @@ import static net.minecraft.network.syncher.EntityDataSerializers.*;
 import static com.habitrain.core.network.replay.VisualTape.*;
 
 final class WorldEntityRecorder {
-    private static final Set<EntityDataSerializer<?>> VISUAL=Set.of(BYTE,INT,LONG,FLOAT,BOOLEAN,BLOCK_STATE,OPTIONAL_BLOCK_STATE,
-            ROTATIONS,DIRECTION,POSE,VECTOR3,QUATERNION,CAT_VARIANT,WOLF_VARIANT,FROG_VARIANT,PAINTING_VARIANT,ARMADILLO_STATE,SNIFFER_STATE,VILLAGER_DATA);
+    private static final class VisualSerializers {
+        static final Set<EntityDataSerializer<?>> SET = Set.of(BYTE, INT, LONG, FLOAT, BOOLEAN, BLOCK_STATE, OPTIONAL_BLOCK_STATE,
+                ROTATIONS, DIRECTION, POSE, VECTOR3, QUATERNION, CAT_VARIANT, WOLF_VARIANT, FROG_VARIANT, PAINTING_VARIANT, ARMADILLO_STATE, SNIFFER_STATE, VILLAGER_DATA);
+    }
     private final Builder tape;
     private final SceneBounds bounds;
     private final AABB box;
@@ -68,7 +70,7 @@ final class WorldEntityRecorder {
             buf.writeUUID(id); buf.writeUtf(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString());
             var values=new ArrayList<SynchedEntityData.DataValue<?>>(); var raw=entity.getEntityData().getNonDefaultValues();
             if(raw!=null) for(var value:raw) {
-                if(VISUAL.contains(value.serializer())) values.add(value);
+                if(VisualSerializers.SET.contains(value.serializer())) values.add(value);
                 else if(value.serializer()==ITEM_STACK) values.add(new SynchedEntityData.DataValue<>(value.id(),ITEM_STACK,visibleStack((ItemStack)value.value())));
                 else if(entity instanceof Display.TextDisplay && value.serializer()==COMPONENT) {
                     String text=((net.minecraft.network.chat.Component)value.value()).getString(512);

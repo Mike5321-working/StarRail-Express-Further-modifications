@@ -99,6 +99,7 @@ public class GameLifecycleHandler {
             BackpackSearchHandler.clearAllSearches();
 
             // 清除跨局静态状态
+            com.habitrain.core.game.sre.role.HabiRoundSession.clearAll();
             com.habitrain.core.game.sre.match.MvpScoreTracker.resetAll();
             com.habitrain.core.game.sre.role.component.FlowerGirlComponent.clearMeleeImmune();
 

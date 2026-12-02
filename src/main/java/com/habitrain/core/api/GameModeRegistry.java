@@ -57,6 +57,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public class GameModeRegistry {
     private static final Logger LOGGER = LoggerFactory.getLogger("GameModeRegistry");
     private static final Map<String, GameMode> REGISTRY = new LinkedHashMap<>();
+    /** Registered canonical mode IDs captured at registration time so runtime/cleanup paths never fail on throwing getId(). */
+    private static final Map<GameMode, String> CANONICAL_IDS = new IdentityHashMap<>();
     private static final Map<ResourceKey<Level>, GameMode> ACTIVE_MODES = new ConcurrentHashMap<>();
     private static final Map<ResourceKey<Level>, UUID> ACTIVE_SESSIONS = new ConcurrentHashMap<>();
     private static final Set<ResourceKey<Level>> PENDING_START_EVENTS = ConcurrentHashMap.newKeySet();
@@ -81,8 +83,10 @@ public class GameModeRegistry {
             throw new IllegalStateException("GameMode registry is frozen! Register modes during mod initialization only.");
         }
         String fullId = modId + ":" + modeId;
-        // API-TV-09：在写入 REGISTRY 之前校验并读取 displayName，防止 getter 抛异常残留脏注册项
+        // API-TV-09：在写入 REGISTRY 之前校验并读取 displayName 与 canonicalId，防止 getter 抛异常残留脏注册项
         String displayName = mode.getDisplayName();
+        String rawId = mode.getId();
+        String canonicalId = (rawId != null && !rawId.isBlank()) ? rawId : fullId;
         synchronized (REGISTRY) {
             if (frozen) {
                 throw new IllegalStateException("GameMode registry is frozen! Register modes during mod initialization only.");
@@ -91,6 +95,7 @@ public class GameModeRegistry {
                 throw new IllegalArgumentException("GameMode '" + fullId + "' is already registered!");
             }
             REGISTRY.put(fullId, mode);
+            CANONICAL_IDS.put(mode, canonicalId);
         }
         LOGGER.info("Registered GameMode: {} ({})", fullId, displayName);
     }
@@ -161,30 +166,39 @@ public class GameModeRegistry {
                     "An SRE game is already running or starting in " + levelKey.location());
         }
         if (CoreSpi.startNativeMode(mode, level)) return;
+        String modeId = canonicalIdOf(mode, fullId);
         if (!CoreSpi.reserveMatch(level)) throw new IllegalStateException("Another match already owns this server");
-        GameMode existing = ACTIVE_MODES.putIfAbsent(levelKey, mode);
-        if (existing != null) {
-            throw new IllegalStateException("A GameMode is already active in " + levelKey.location());
-        }
         UUID session = UUID.randomUUID();
-        ACTIVE_SESSIONS.put(levelKey, session);
-        PASSIVE_CACHE.remove(levelKey);
-        CoreSpi.invalidateTaskPoolCache(mode.getId());
-        PENDING_START_EVENTS.add(levelKey);
+        boolean activePublished = false;
+        boolean enteredMode = false;
         try {
+            GameMode existing = ACTIVE_MODES.putIfAbsent(levelKey, mode);
+            if (existing != null) {
+                throw new IllegalStateException("A GameMode is already active in " + levelKey.location());
+            }
+            activePublished = true;
+            ACTIVE_SESSIONS.put(levelKey, session);
+            PASSIVE_CACHE.remove(levelKey);
+            CoreSpi.invalidateTaskPoolCache(modeId);
+            PENDING_START_EVENTS.add(levelKey);
+            enteredMode = true;
             mode.onPreStart(level);
             if (!isCurrentSession(levelKey, mode, session)) return;
             mode.onStart(level);
             LOGGER.info("Started GameMode: {} in {}", fullId, levelKey.location());
         } catch (Throwable t) {
-            if (isCurrentSession(levelKey, mode, session)) {
+            if (!activePublished) {
+                CoreSpi.releaseMatch(level);
+            } else if (isCurrentSession(levelKey, mode, session)) {
                 PENDING_START_EVENTS.remove(levelKey);
                 ACTIVE_SESSIONS.remove(levelKey, session);
                 ACTIVE_MODES.remove(levelKey, mode);
                 try {
-                    mode.onCleanup(level);
+                    if (enteredMode) {
+                        mode.onCleanup(level);
+                    }
                 } catch (Throwable cleanupError) {
-                    LOGGER.error("GameMode cleanup failed after start error for {}", fullId, cleanupError);
+                    LOGGER.error("GameMode cleanup failed after start error for {}", modeId, cleanupError);
                 } finally {
                     CoreSpi.releaseMatch(level);
                 }
@@ -219,29 +233,33 @@ public class GameModeRegistry {
         ACTIVE_SESSIONS.remove(levelKey);
         PASSIVE_CACHE.remove(levelKey);
         if (mode != null) {
-            // API-TV-08：若在 onPreStart / onStart 内同步触发了 stop()，必须先补发 STARTED 再发 ROUND_ENDED
-            if (PENDING_START_EVENTS.remove(levelKey)) {
-                fireStarted(level);
-            }
-            CoreSpi.invalidateTaskPoolCache(mode.getId());
-            // API-TV-07：用 try/finally 保证 onEnd 抛异常或 Error 时 onCleanup 与 ROUND_ENDED 仍会执行，
-            // 且对 null WinResult 做兜底避免在日志处 NPE 吞掉结算事件。
+            String modeId = canonicalIdOf(mode, "unknown");
+            // API-TV-07：统一 try/finally 保护，确保缓存失效/onEnd/onCleanup 任一步抛错都不跳过清理、结算事件与对局预约释放。
             try {
+                // API-TV-08：若在 onPreStart / onStart 内同步触发了 stop()，必须先补发 STARTED 再发 ROUND_ENDED
+                if (PENDING_START_EVENTS.remove(levelKey)) {
+                    fireStarted(level);
+                }
+                try {
+                    CoreSpi.invalidateTaskPoolCache(modeId);
+                } catch (Throwable cacheError) {
+                    LOGGER.error("Task pool cache invalidation failed for {} in {}", modeId, levelKey.location(), cacheError);
+                }
                 try {
                     mode.onEnd(level, effectiveResult);
                 } catch (Throwable e) {
-                    LOGGER.error("GameMode onEnd failed for {} in {}", mode.getId(), levelKey.location(), e);
+                    LOGGER.error("GameMode onEnd failed for {} in {}", modeId, levelKey.location(), e);
                 } finally {
                     try {
                         mode.onCleanup(level);
                     } catch (Throwable cleanupError) {
-                        LOGGER.error("GameMode onCleanup failed for {} in {}", mode.getId(), levelKey.location(), cleanupError);
+                        LOGGER.error("GameMode onCleanup failed for {} in {}", modeId, levelKey.location(), cleanupError);
                     }
                 }
                 LOGGER.info("Stopped GameMode: {} in {} (result: {})",
-                        mode.getId(), levelKey.location(), effectiveResult.getReason());
+                        modeId, levelKey.location(), effectiveResult.getReason());
             } finally {
-                try { fireRoundEnded(level, mode, effectiveResult); }
+                try { fireRoundEnded(level, modeId, effectiveResult); }
                 finally { CoreSpi.releaseMatch(level); }
             }
         }
@@ -257,12 +275,12 @@ public class GameModeRegistry {
     }
 
     /** 审核 A7：结算事件的空集 settlement（见 {@link #stop(ServerLevel, WinResult)} 注释）。 */
-    private static void fireRoundEnded(ServerLevel level, GameMode mode, WinResult result) {
+    private static void fireRoundEnded(ServerLevel level, String modeId, WinResult result) {
         try {
             MatchSettlement settlement = new MatchSettlement(
-                    mode.getId(),
+                    modeId,
                     MatchWinKind.NONE,
-                    level.dimension().location() + "|" + level.getGameTime() + "|" + mode.getId(),
+                    level.dimension().location() + "|" + level.getGameTime() + "|" + modeId,
                     Set.of(),
                     Set.of(),
                     Map.of());
@@ -272,7 +290,7 @@ public class GameModeRegistry {
         } finally {
             // result 只用于日志；显式引用避免「未使用参数」的误读。
             if (result == null) {
-                LOGGER.debug("GameMode {} stopped with null WinResult", mode.getId());
+                LOGGER.debug("GameMode {} stopped with null WinResult", modeId);
             }
         }
     }
@@ -314,7 +332,7 @@ public class GameModeRegistry {
                         }
                     }
                 } catch (Throwable t) {
-                    LOGGER.error("GameMode {} tick failed in {}", mode.getId(), levelKey.location(), t);
+                    LOGGER.error("GameMode {} tick failed in {}", canonicalIdOf(mode, "unknown"), levelKey.location(), t);
                 }
             }
         }
@@ -364,17 +382,40 @@ public class GameModeRegistry {
                     matches.add(m);
                 }
             } catch (Throwable t) {
-                LOGGER.error("GameMode.isActive failed for {} in {}", m.getId(), levelKey.location(), t);
+                LOGGER.error("GameMode.isActive failed for {} in {}", canonicalIdOf(m, "unknown"), levelKey.location(), t);
             }
         }
         GameMode passive = matches.isEmpty() ? null : matches.get(0);
         if (matches.size() > 1) {
             LOGGER.warn("Multiple passive GameModes are active in {} ({}); '{}' wins by registration order: {}",
-                    levelKey.location(), matches.size(), passive != null ? passive.getId() : "?",
-                    matches.stream().map(GameMode::getId).toList());
+                    levelKey.location(), matches.size(), passive != null ? canonicalIdOf(passive, "?") : "?",
+                    matches.stream().map(m -> canonicalIdOf(m, "?")).toList());
         }
         PASSIVE_CACHE.put(levelKey, new PassiveLookup(gameTime, passive));
         return Optional.ofNullable(passive);
+    }
+
+    private static String canonicalIdOf(GameMode mode, String fallback) {
+        if (mode == null) {
+            return fallback != null ? fallback : "unknown";
+        }
+        synchronized (REGISTRY) {
+            String cached = CANONICAL_IDS.get(mode);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        if (fallback != null && !fallback.isBlank()) {
+            return fallback;
+        }
+        try {
+            String id = mode.getId();
+            if (id != null && !id.isBlank()) {
+                return id;
+            }
+        } catch (Throwable ignored) {
+        }
+        return mode.getClass().getName();
     }
 
     private static boolean isCurrentSession(ResourceKey<Level> level, GameMode mode, UUID session) {

@@ -262,4 +262,39 @@ class ReplayArchiveFallbackTest {
         assertNotNull(encoded.replay().manifest());
         assertEquals(m.hash(), encoded.replay().manifest().hash());
     }
+
+    @Test void loadLatestSkipsCorruptedNewestRoundMapAndFallsBackToOlderValidRound() throws Exception {
+        Path root = tempDir.resolve("corrupt-newest-fallback");
+        UUID older = UUID.randomUUID();
+        UUID newer = UUID.randomUUID();
+        UUID participant = UUID.randomUUID();
+
+        var olderMap = manifest("1".repeat(64), 1);
+        var newerMap = manifest("2".repeat(64), 2);
+        var olderSummary = summaryPacket(older, participant, olderMap, 180);
+        var newerSummary = summaryPacket(newer, participant, newerMap, 360);
+        byte[] oldPatch = {10, 20, 30};
+        byte[] oldVoice = {7, 8, 9};
+
+        var store = new ReplayArchive(root);
+        assertTrue(store.save(older, 1000L, olderMap.hash(), ReplayArchiveData.encode(olderSummary),
+                List.of(oldPatch), oldVoice));
+        assertTrue(store.save(newer, 2000L, newerMap.hash(), ReplayArchiveData.encode(newerSummary),
+                List.of(new byte[]{1, 2}, new byte[]{3, 4}), new byte[]{5, 6}));
+
+        // Corrupt the newest round's map file section index so sections(newer, all) throws IOException
+        Path newerMapFile = root.resolve("maps").resolve(newerMap.hash() + ".map");
+        assertTrue(java.nio.file.Files.isRegularFile(newerMapFile));
+        java.nio.file.Files.write(newerMapFile, new byte[]{0x7F, 0x7F, 0x7F, 0x7F});
+
+        var reopened = new ReplayArchive(root);
+        var latest = reopened.loadLatest();
+        assertNotNull(latest, "Corrupted newest round must not block recovery of older valid round");
+        assertEquals(older, latest.id());
+        assertEquals(180, latest.packet().replay().durationTicks());
+        assertEquals(olderMap.hash(), latest.map().manifest().hash());
+        assertEquals(1, latest.map().patches().size());
+        assertArrayEquals(oldPatch, latest.map().patches().get(0));
+        assertArrayEquals(oldVoice, latest.voice());
+    }
 }

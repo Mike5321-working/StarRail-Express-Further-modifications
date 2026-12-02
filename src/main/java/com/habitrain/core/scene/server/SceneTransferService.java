@@ -103,11 +103,16 @@ public final class SceneTransferService {
 
     private final Map<UUID, Map<String, ServedRequest>> lastServed = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastWarnNanos = new ConcurrentHashMap<>();
-    private record InstanceGrant(String instanceId, String targetHash) {}
-    private record TransferAuthorization(long compressedSize, File stagingFile, String stagingId, File deltaFile,
-                                         java.util.Set<InstanceGrant> instanceGrants) {
-        TransferAuthorization(long size, File staged, String stagingId, File delta) {
-            this(size, staged, stagingId, delta, null); // public or owner-only staging grant
+    record InstanceGrant(String instanceId, String targetHash) {}
+    record TransferAuthorization(long compressedSize, File stagingFile, String stagingId, File deltaFile,
+                                 boolean publicGrant, boolean adminPreviewGrant,
+                                 java.util.Set<InstanceGrant> instanceGrants) {
+        boolean hasStaging() {
+            return stagingId != null && !stagingId.isBlank() && stagingFile != null;
+        }
+        boolean hasAnyGrant() {
+            return publicGrant || adminPreviewGrant || hasStaging()
+                    || (instanceGrants != null && !instanceGrants.isEmpty());
         }
     }
 
@@ -154,9 +159,9 @@ public final class SceneTransferService {
 
         TransferAuthorization authorization = manifestAllowlist.getOrDefault(playerId, Map.of())
                 .get(sha256);
-        if (authorization == null || !isCurrentlyVisible(player, authorization)) {
+        if (authorization == null || !isCurrentlyAuthorized(player, sha256, authorization)) {
             if (shouldLogWarn(playerId)) {
-                LOGGER.warn("玩家 {} 请求了未由 Manifest 授权的场景资产: {}", player.getName().getString(), sha256);
+                LOGGER.warn("玩家 {} 请求了未由 Manifest 授权或权限已回收的场景资产: {}", player.getName().getString(), sha256);
             }
             sendStatus(player, sha256, transferId, requestId, offset,
                     SceneAssetChunkStatusS2C.Status.NOT_AUTHORIZED, 0);
@@ -236,10 +241,13 @@ public final class SceneTransferService {
                               TransferAuthorization authorization, String sha256,
                               long transferId, long requestId, long offset, long expectedLen, int readLen) {
         final long dispatchServiceEpoch = this.serviceEpoch;
-        final File sourceFile = authorization.stagingFile() != null ? authorization.stagingFile()
+        final boolean useStaging = authorization.hasStaging()
+                && hasAdminAccess(player)
+                && SceneStagingService.getInstance().isActiveStagingFor(playerId, authorization.stagingId(), sha256);
+        final File sourceFile = useStaging ? authorization.stagingFile()
                 : authorization.deltaFile() != null ? authorization.deltaFile()
                 : SceneAssetStore.getInstance().assetPath(sha256);
-        Runnable readTask = () -> readAndSend(player, playerId, slotEpoch, sourceFile, sha256,
+        Runnable readTask = () -> readAndSend(player, playerId, slotEpoch, sourceFile, useStaging, sha256,
                 transferId, requestId, offset, expectedLen, readLen);
         long readyAt = governor.reserve(playerId, readLen, bytesPerSecond(getBandwidthPhase(playerId)));
         // 必须与 governor 同一时基，否则注入假时钟时这里的等待时间不可验证。
@@ -294,7 +302,7 @@ public final class SceneTransferService {
 
     /** IO 线程：解析文件并校验长度、读盘 + 计算 CRC，再跳回服务端线程发送。 */
     private void readAndSend(ServerPlayer player, UUID playerId, long slotEpoch,
-                             File file, String sha256,
+                             File file, boolean fromStaging, String sha256,
                              long transferId, long requestId, long offset, long expectedLen, int readLen) {
         if (!isCurrentSlot(playerId, slotEpoch)) {
             releasePlayerSlot(playerId, slotEpoch);
@@ -320,8 +328,14 @@ public final class SceneTransferService {
                 try {
                     if (!isCurrentSlot(playerId, slotEpoch)) return;
                     TransferAuthorization current = manifestAllowlist.getOrDefault(playerId, Map.of()).get(sha256);
+                    boolean authorized = current != null && isCurrentlyAuthorized(player, sha256, current);
+                    if (authorized && fromStaging && !current.publicGrant()) {
+                        authorized = current.hasStaging()
+                                && hasAdminAccess(player)
+                                && SceneStagingService.getInstance().isActiveStagingFor(playerId, current.stagingId(), sha256);
+                    }
                     if (isCurrentSlot(playerId, slotEpoch) && player.connection != null && !player.hasDisconnected()
-                            && current != null && isCurrentlyVisible(player, current)) {
+                            && authorized) {
                         ServerPlayNetworking.send(player, payload);
                     } else {
                         sendStatus(player, sha256, transferId, requestId, offset,
@@ -355,7 +369,14 @@ public final class SceneTransferService {
         if (playerId == null || !SceneAssetDescriptor.isValidSha256(sha256)
                 || compressedSize <= 0 || compressedSize > MAX_FILE_SIZE) return;
         manifestAllowlist.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>())
-                .put(sha256.toLowerCase(Locale.ROOT), new TransferAuthorization(compressedSize, null, "", null));
+                .compute(sha256.toLowerCase(Locale.ROOT), (key, prior) -> new TransferAuthorization(
+                        compressedSize,
+                        prior != null ? prior.stagingFile() : null,
+                        prior != null ? prior.stagingId() : "",
+                        null,
+                        true,
+                        prior != null && prior.adminPreviewGrant(),
+                        prior != null ? prior.instanceGrants() : null));
     }
 
     /**
@@ -371,15 +392,42 @@ public final class SceneTransferService {
                 && instance.assetHash().equalsIgnoreCase(targetHash);
     }
 
-    private boolean isCurrentlyVisible(ServerPlayer player, TransferAuthorization authorization) {
-        if (authorization.instanceGrants() == null) return true;
+    static boolean isAuthorizationActive(TransferAuthorization auth, boolean hasAdminAccess,
+                                         boolean stagingActive, boolean instanceVisible) {
+        if (auth == null) return false;
+        if (auth.publicGrant()) return true;
+        if (auth.instanceGrants() != null && !auth.instanceGrants().isEmpty() && instanceVisible) return true;
+        if (auth.adminPreviewGrant() && hasAdminAccess) return true;
+        return auth.hasStaging() && hasAdminAccess && stagingActive;
+    }
+
+    private static boolean hasAdminAccess(ServerPlayer player) {
+        return player != null && player.hasPermissions(2)
+                && !com.habitrain.core.api.menu.MenuGateApi.isBlocked(player, player.getServer());
+    }
+
+    private boolean isInstanceVisible(ServerPlayer player, java.util.Set<InstanceGrant> grants) {
+        if (grants == null || grants.isEmpty()) return false;
         SceneInstanceService instances = SceneInstanceService.getInstance();
         if (!instances.isGlobalEnabled()) return false;
         String dimension = player.serverLevel().dimension().location().toString();
-        for (InstanceGrant grant : authorization.instanceGrants()) {
-            if (instanceAllows(instances.get(grant.instanceId()).orElse(null), player.getUUID(), dimension, grant.targetHash())) return true;
+        for (InstanceGrant grant : grants) {
+            if (instanceAllows(instances.get(grant.instanceId()).orElse(null),
+                    player.getUUID(), dimension, grant.targetHash())) return true;
         }
         return false;
+    }
+
+    private boolean isCurrentlyAuthorized(ServerPlayer player, String sha256, TransferAuthorization authorization) {
+        if (player == null || authorization == null) return false;
+        if (authorization.publicGrant()) return true;
+        boolean instanceVisible = isInstanceVisible(player, authorization.instanceGrants());
+        if (instanceVisible) return true;
+        boolean adminAccess = (authorization.adminPreviewGrant() || authorization.hasStaging())
+                && hasAdminAccess(player);
+        boolean stagingActive = adminAccess && authorization.hasStaging()
+                && SceneStagingService.getInstance().isActiveStagingFor(player.getUUID(), authorization.stagingId(), sha256);
+        return isAuthorizationActive(authorization, adminAccess, stagingActive, false);
     }
 
     public void authorizeInstanceAsset(ServerPlayer player, com.habitrain.core.api.scene.model.SceneInstance instance,
@@ -398,12 +446,18 @@ public final class SceneTransferService {
 
     private void grantInstanceHash(UUID playerId, String hash, long bytes, File deltaFile, InstanceGrant grant) {
         manifestAllowlist.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>()).compute(hash.toLowerCase(Locale.ROOT), (key, prior) -> {
-            if (prior != null && prior.instanceGrants() == null) return prior;
             java.util.Set<InstanceGrant> grants = new java.util.HashSet<>();
-            if (prior != null) grants.addAll(prior.instanceGrants());
+            if (prior != null && prior.instanceGrants() != null) grants.addAll(prior.instanceGrants());
             grants.removeIf(old -> SceneInstanceService.getInstance().get(old.instanceId()).isEmpty());
             grants.add(grant);
-            return new TransferAuthorization(bytes, null, "", deltaFile, java.util.Set.copyOf(grants));
+            return new TransferAuthorization(
+                    bytes,
+                    prior != null ? prior.stagingFile() : null,
+                    prior != null ? prior.stagingId() : "",
+                    deltaFile != null ? deltaFile : (prior != null ? prior.deltaFile() : null),
+                    prior != null && prior.publicGrant(),
+                    prior != null && prior.adminPreviewGrant(),
+                    java.util.Set.copyOf(grants));
         });
     }
 
@@ -414,6 +468,49 @@ public final class SceneTransferService {
         if (info != null && info.isValid() && info.matchesTarget(descriptor.sha256())) {
             authorizeDelta(player.getUUID(), info.patchSha256(), info.patchBytes());
         }
+    }
+
+    /** Admin-editor preview grant: expires immediately if OP2 or MenuGate access is revoked. */
+    public void authorizeAdminPreviewAsset(ServerPlayer player, String mapKey, SceneAssetDescriptor descriptor) {
+        if (player == null || descriptor == null || !descriptor.isValid() || !hasAdminAccess(player)) return;
+        authorizeAdminPreview(player.getUUID(), descriptor.sha256(), descriptor.compressedSize());
+        SceneDeltaStore.DeltaInfo info = SceneDeltaStore.getInstance().get(mapKey);
+        if (info != null && info.isValid() && info.matchesTarget(descriptor.sha256())) {
+            authorizeAdminPreviewDelta(player.getUUID(), info.patchSha256(), info.patchBytes());
+        }
+    }
+
+    void authorizeAdminPreview(UUID playerId, String sha256, long compressedSize) {
+        if (playerId == null || !SceneAssetDescriptor.isValidSha256(sha256)
+                || compressedSize <= 0 || compressedSize > MAX_FILE_SIZE) return;
+        manifestAllowlist.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>())
+                .compute(sha256.toLowerCase(Locale.ROOT), (key, prior) -> new TransferAuthorization(
+                        compressedSize,
+                        prior != null ? prior.stagingFile() : null,
+                        prior != null ? prior.stagingId() : "",
+                        prior != null ? prior.deltaFile() : null,
+                        prior != null && prior.publicGrant(),
+                        true,
+                        prior != null ? prior.instanceGrants() : null));
+    }
+
+    void authorizeAdminPreviewDelta(UUID playerId, String patchSha256, long patchBytes) {
+        if (playerId == null || !SceneAssetDescriptor.isValidSha256(patchSha256)
+                || patchBytes <= 0 || patchBytes > MAX_FILE_SIZE) return;
+        File patchFile = SceneDeltaStore.getInstance().patchFile(patchSha256);
+        if (patchFile == null) {
+            LOGGER.warn("拒绝授权不存在的管理员预览增量补丁: {}", patchSha256);
+            return;
+        }
+        manifestAllowlist.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>())
+                .compute(patchSha256.toLowerCase(Locale.ROOT), (key, prior) -> new TransferAuthorization(
+                        patchBytes,
+                        prior != null ? prior.stagingFile() : null,
+                        prior != null ? prior.stagingId() : "",
+                        patchFile,
+                        prior != null && prior.publicGrant(),
+                        true,
+                        prior != null ? prior.instanceGrants() : null));
     }
 
     /**
@@ -431,8 +528,14 @@ public final class SceneTransferService {
             return;
         }
         manifestAllowlist.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>())
-                .put(patchSha256.toLowerCase(Locale.ROOT),
-                         new TransferAuthorization(patchBytes, null, "", patchFile));
+                .compute(patchSha256.toLowerCase(Locale.ROOT), (key, prior) -> new TransferAuthorization(
+                        patchBytes,
+                        prior != null ? prior.stagingFile() : null,
+                        prior != null ? prior.stagingId() : "",
+                        patchFile,
+                        true,
+                        prior != null && prior.adminPreviewGrant(),
+                        prior != null ? prior.instanceGrants() : null));
     }
 
     /**
@@ -446,10 +549,10 @@ public final class SceneTransferService {
             sendDeltaOffer(player, SceneAssetDeltaOfferS2C.none(target));
             return;
         }
-        // 仅允许已被授权下载目标资产的玩家探测增量补丁
+        // 仅允许已被授权且当前仍有效的玩家探测增量补丁
         Map<String, TransferAuthorization> playerAllowlist = manifestAllowlist.get(player.getUUID());
-        if (playerAllowlist == null || !playerAllowlist.containsKey(target)
-                || !isCurrentlyVisible(player, playerAllowlist.get(target))) {
+        TransferAuthorization targetGrant = playerAllowlist == null ? null : playerAllowlist.get(target);
+        if (targetGrant == null || !isCurrentlyAuthorized(player, target, targetGrant)) {
             sendDeltaOffer(player, SceneAssetDeltaOfferS2C.none(target));
             return;
         }
@@ -463,15 +566,19 @@ public final class SceneTransferService {
             sendDeltaOffer(player, SceneAssetDeltaOfferS2C.none(target));
             return;
         }
-        TransferAuthorization targetGrant = playerAllowlist.get(target);
-        if (targetGrant.instanceGrants() == null) {
+        if (targetGrant.publicGrant()) {
             authorizeDelta(player.getUUID(), info.patchSha256(), info.patchBytes());
-        } else {
+        } else if (targetGrant.adminPreviewGrant() && hasAdminAccess(player)) {
+            authorizeAdminPreviewDelta(player.getUUID(), info.patchSha256(), info.patchBytes());
+        } else if (targetGrant.instanceGrants() != null && !targetGrant.instanceGrants().isEmpty()) {
             for (InstanceGrant grant : targetGrant.instanceGrants()) {
                 File file = SceneDeltaStore.getInstance().patchFile(info.patchSha256());
                 if (file != null)
                     grantInstanceHash(player.getUUID(), info.patchSha256(), info.patchBytes(), file, grant);
             }
+        } else {
+            sendDeltaOffer(player, SceneAssetDeltaOfferS2C.none(target));
+            return;
         }
         sendDeltaOffer(player, new SceneAssetDeltaOfferS2C(
                 target, SceneAssetDeltaOfferS2C.Status.OK,
@@ -483,15 +590,21 @@ public final class SceneTransferService {
         ServerPlayNetworking.send(player, payload);
     }
 
-    /** Grants one administrator access to one staging file; no other player is authorized. */
+    /** Grants one administrator access to one staging file; requires active OP2 + MenuGate + staging session. */
     public void authorizeStaging(UUID playerId, String stagingId, String sha256, long compressedSize) {
         if (playerId == null || stagingId == null || !SceneAssetDescriptor.isValidSha256(sha256)
                 || compressedSize <= 0 || compressedSize > MAX_FILE_SIZE) return;
         File stagingFile = SceneAssetStore.getInstance().getStagingAssetFile(stagingId);
         if (stagingFile == null || stagingFile.length() != compressedSize) return;
         manifestAllowlist.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>())
-                .put(sha256.toLowerCase(Locale.ROOT),
-                        new TransferAuthorization(compressedSize, stagingFile, stagingId, null));
+                .compute(sha256.toLowerCase(Locale.ROOT), (key, prior) -> new TransferAuthorization(
+                        compressedSize,
+                        stagingFile,
+                        stagingId,
+                        prior != null ? prior.deltaFile() : null,
+                        prior != null && prior.publicGrant(),
+                        prior != null && prior.adminPreviewGrant(),
+                        prior != null ? prior.instanceGrants() : null));
     }
 
     public void revokeStaging(String stagingId) {
@@ -503,14 +616,26 @@ public final class SceneTransferService {
                 boolean published = SceneAssetStore.getInstance().getAllDescriptors().values().stream()
                         .anyMatch(value -> value.sha256().equalsIgnoreCase(entry.getKey())
                                 && value.compressedSize() == authorization.compressedSize());
-                if (published) {
-                    authorizations.replace(entry.getKey(), authorization,
-                            new TransferAuthorization(authorization.compressedSize(), null, "", null));
+                TransferAuthorization updated = new TransferAuthorization(
+                        authorization.compressedSize(),
+                        null,
+                        "",
+                        authorization.deltaFile(),
+                        authorization.publicGrant(),
+                        authorization.adminPreviewGrant() || published,
+                        authorization.instanceGrants());
+                if (updated.hasAnyGrant()) {
+                    authorizations.replace(entry.getKey(), authorization, updated);
                 } else {
                     authorizations.remove(entry.getKey(), authorization);
                 }
             }
         }
+    }
+
+    TransferAuthorization authorizationForTests(UUID playerId, String sha256) {
+        return manifestAllowlist.getOrDefault(playerId, Map.of())
+                .get(sha256 == null ? "" : sha256.toLowerCase(Locale.ROOT));
     }
 
     boolean hasStagingAuthorization(UUID playerId, String stagingId, String sha256) {

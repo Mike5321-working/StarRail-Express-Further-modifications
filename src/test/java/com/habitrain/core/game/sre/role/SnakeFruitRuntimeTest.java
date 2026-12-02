@@ -207,4 +207,137 @@ class SnakeFruitRuntimeTest {
         assertEquals(ChatFormatting.RED.getColor(), increased.getSiblings().getFirst().getStyle().getColor().getValue());
         assertEquals("500 +∞%", AppleShopPriceDisplay.amount(0, 500).getString());
     }
+
+    @Test void appleShopFixedQuoteRestoresOnSameRoundReconnectAndInvalidatesOnRoleChangeDeathOrShopMismatch() {
+        var playerId = java.util.UUID.randomUUID();
+        var roundId = "round-apple-1";
+        var entries = HabiRoleShops.snakeFruitShop();
+        var sig = AppleShopSignature.of(entries.getFirst());
+        var quotes = java.util.Map.of(0, new ApplePriceState.Quote<>(sig, 150, 42));
+        long appliedAt = 1000L;
+        long settledAt = appliedAt + com.habitrain.core.game.sre.role.shop.SnakeFruitPricePolicy.DURATION_TICKS + 10L;
+
+        try {
+            var before = new ApplePriceState<AppleShopSignature>();
+            before.applyWithSecret("test:merchant",
+                    appliedAt + com.habitrain.core.game.sre.role.shop.SnakeFruitPricePolicy.DURATION_TICKS,
+                    123L, 456L, 789L, false, quotes);
+            before.advanceSyncedFrame(appliedAt);
+            com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.save(
+                    net.minecraft.world.level.Level.OVERWORLD, roundId, playerId, before, entries.size());
+
+            // Reconnect in same round after settle window -> fixed quote 42 is restored
+            var reconnected = new ApplePriceState<AppleShopSignature>();
+            assertEquals(1, com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.restore(
+                    net.minecraft.world.level.Level.OVERWORLD, roundId, playerId,
+                    "test:merchant", true, entries, settledAt, reconnected));
+            var restoredQuote = reconnected.quote("test:merchant", 0, sig, settledAt);
+            assertNotNull(restoredQuote);
+            assertEquals(42, restoredQuote.price());
+
+            // Shop signature mismatch invalidates the saved quote
+            var mismatchedEntries = java.util.List.of(new ShopEntry(Items.DIAMOND.getDefaultInstance(), 150, ShopEntry.Type.TOOL));
+            var mismatch = new ApplePriceState<AppleShopSignature>();
+            assertEquals(0, com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.restore(
+                    net.minecraft.world.level.Level.OVERWORLD, roundId, playerId,
+                    "test:merchant", true, mismatchedEntries, settledAt, mismatch));
+            assertTrue(mismatch.isEmpty());
+
+            // Re-save, then role change must invalidate
+            com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.save(
+                    net.minecraft.world.level.Level.OVERWORLD, roundId, playerId, before, entries.size());
+            var changedRole = new ApplePriceState<AppleShopSignature>();
+            assertEquals(0, com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.restore(
+                    net.minecraft.world.level.Level.OVERWORLD, roundId, playerId,
+                    "test:other_role", true, entries, settledAt, changedRole));
+
+            // Re-save, then death/elimination must invalidate
+            com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.save(
+                    net.minecraft.world.level.Level.OVERWORLD, roundId, playerId, before, entries.size());
+            var eliminated = new ApplePriceState<AppleShopSignature>();
+            assertEquals(0, com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.restore(
+                    net.minecraft.world.level.Level.OVERWORLD, roundId, playerId,
+                    "test:merchant", false, entries, settledAt, eliminated));
+        } finally {
+            com.habitrain.core.game.sre.role.shop.AppleShopReconnectStore.clearAll();
+        }
+    }
+
+    @Test void economyProfileAndManagedRoleCopyPreservesCurrencyWeightFailedMessageAndIsolatesStack() {
+        var stack = Items.EMERALD.getDefaultInstance();
+        stack.setCount(3);
+        var original = new ShopEntry(
+                stack, 75, ShopEntry.Type.TOOL, ShopEntry.Currency.MINIGAME_TOKEN, 4);
+        original.setFailedMessage(net.minecraft.network.chat.Component.literal("tokens required"));
+
+        var profile = com.habitrain.core.api.role.v2.definition.RoleEconomyProfile.builder()
+                .entry(original)
+                .build();
+
+        // Mutate original stack & failed message after profile construction
+        stack.setCount(1);
+        original.setFailedMessage(net.minecraft.network.chat.Component.literal("mutated"));
+
+        var copiedList = profile.resolve();
+        assertEquals(1, copiedList.size());
+        ShopEntry copied = copiedList.getFirst();
+        assertEquals(75, copied.price());
+        assertEquals(ShopEntry.Type.TOOL, copied.type());
+        assertEquals(ShopEntry.Currency.MINIGAME_TOKEN, copied.currency());
+        assertEquals(4, copied.weight());
+        assertEquals("tokens required", copied.getFailedMessage().getString());
+        assertEquals(3, copied.stack().getCount());
+
+        // Mutating returned stack must not affect subsequent resolves
+        copied.stack().setCount(64);
+        assertEquals(3, profile.resolve().getFirst().stack().getCount());
+
+        // RoleEconomyProfile.equals/hashCode distinguishes currency, weight, and failedMessage
+        var mutatedCountProfile = com.habitrain.core.api.role.v2.definition.RoleEconomyProfile.builder()
+                .entry(copied)
+                .build();
+        var cleanOriginal = new ShopEntry(
+                new net.minecraft.world.item.ItemStack(Items.EMERALD, 3),
+                75, ShopEntry.Type.TOOL, ShopEntry.Currency.MINIGAME_TOKEN, 4);
+        cleanOriginal.setFailedMessage(net.minecraft.network.chat.Component.literal("tokens required"));
+        var equalProfile = com.habitrain.core.api.role.v2.definition.RoleEconomyProfile.builder()
+                .entry(cleanOriginal)
+                .build();
+        assertEquals(profile, equalProfile);
+        assertEquals(profile.hashCode(), equalProfile.hashCode());
+        assertNotEquals(profile, mutatedCountProfile);
+
+        var diffCurrency = com.habitrain.core.api.role.v2.definition.RoleEconomyProfile.builder()
+                .entry(new ShopEntry(new net.minecraft.world.item.ItemStack(Items.EMERALD, 3),
+                        75, ShopEntry.Type.TOOL, ShopEntry.Currency.MONEY, 4))
+                .build();
+        assertNotEquals(profile, diffCurrency);
+
+        // Live economy + ManagedSRERole.getShopEntries() must preserve all fields too
+        var liveProfile = com.habitrain.core.api.role.v2.definition.RoleEconomyProfile.builder()
+                .live(() -> java.util.List.of(cleanOriginal))
+                .build();
+        var def = com.habitrain.core.api.role.v2.definition.RoleDefinition
+                .builder(net.minecraft.resources.ResourceLocation.parse("test:token_merchant"))
+                .presentation(com.habitrain.core.api.role.v2.definition.RolePresentation.builder()
+                        .color(0xFF00AAFF)
+                        .build())
+                .faction(com.habitrain.core.api.role.v2.definition.RoleFactionProfile.builder()
+                        .innocent()
+                        .build())
+                .spawn(com.habitrain.core.api.role.v2.definition.RoleSpawnProfile.builder().defaultMax(1).build())
+                .compatibility(com.habitrain.core.api.role.v2.definition.RoleCompatibilityProfile.builder().build())
+                .visibility(com.habitrain.core.api.role.v2.definition.RoleVisibilityProfile.builder().build())
+                .maxSprintTime(100)
+                .economy(liveProfile)
+                .build();
+        var managed = (com.habitrain.core.role.extension.ManagedSRERole)
+                com.habitrain.core.role.extension.ManagedSRERole.compile(def);
+        var runtimeEntries = managed.getShopEntries();
+        assertEquals(1, runtimeEntries.size());
+        assertEquals(ShopEntry.Currency.MINIGAME_TOKEN, runtimeEntries.getFirst().currency());
+        assertEquals(4, runtimeEntries.getFirst().weight());
+        assertEquals("tokens required", runtimeEntries.getFirst().getFailedMessage().getString());
+        assertEquals(3, runtimeEntries.getFirst().stack().getCount());
+    }
 }

@@ -85,4 +85,28 @@ class WinFoldOwnershipTest {
         assertEquals(WinPatchOp.DECLARE_CUSTOM, folded.op());
         assertEquals(List.of(DECLARATIVE), folded.winners());
     }
+
+    @Test
+    void factionWinWithFoldedAdditiveWinnersPreservesWinnerMutationsForPostStatsSettlement() {
+        WinPatch factionOnly = WinPatch.declareFaction("KILLERS");
+        assertFalse(RoleEventDispatcher.hasWinnerListMutations(factionOnly));
+        assertFalse(RoleEventDispatcher.isPostStatsWinnerPatch(factionOnly));
+
+        WinPatch folded = WinPatch.merge(factionOnly, WinPatch.addWinners(HOOKS));
+        assertEquals(WinPatchOp.DECLARE_FACTION_WIN, folded.op());
+        assertEquals("KILLERS", folded.faction());
+        assertEquals(List.of(HOOKS), folded.winners());
+        assertTrue(RoleEventDispatcher.hasWinnerListMutations(folded),
+                "Folded additive winners on DECLARE_FACTION_WIN must not be dropped");
+        assertTrue(RoleEventDispatcher.isPostStatsWinnerPatch(folded),
+                "Folded faction additive winners must apply after baseline faction stats are generated");
+
+        // Adding a second winner then removing the first preserves only the remaining additive winner
+        WinPatch folded2 = WinPatch.merge(
+                WinPatch.merge(folded, WinPatch.addWinners(DECLARATIVE)),
+                WinPatch.removeWinners(HOOKS));
+        assertEquals(WinPatchOp.DECLARE_FACTION_WIN, folded2.op());
+        assertEquals(List.of(DECLARATIVE), folded2.winners());
+        assertTrue(RoleEventDispatcher.isPostStatsWinnerPatch(folded2));
+    }
 }

@@ -146,4 +146,81 @@ class MapVoteEntryTest {
         assertFalse(settings.maps.containsKey("target_map"));
         assertEquals(List.of("other_map"), mode1.allowedMaps);
     }
+
+    @Test
+    void failedDiscoveryPreservesExistingMapsAndAllowedMapsWhileAuthoritativeEmptyScanStillPrunes() {
+        ModeMapVoteSettings settings = ModeMapVoteSettings.createDefault();
+        MapVoteEntry custom = MapVoteEntry.createDefault();
+        custom.displayName = "My Custom Map";
+        settings.maps.put("station_a", custom);
+        settings.maps.put("station_b", MapVoteEntry.createDefault());
+
+        ModeVoteEntry mode = ModeVoteEntry.createDefault();
+        mode.allowedMaps = new java.util.ArrayList<>(List.of("station_a", "station_b"));
+        settings.modes.put("test_mode", mode);
+
+        // 1) Failed/partial discovery MUST NOT prune station_b or mode.allowedMaps
+        var partialFailed = SREIntegration.MapDiscoveryResult.failed(
+                java.util.Map.of("station_a", new SREIntegration.DiscoveredMapInfo(
+                        "station_a", "Station A", 2, 10, true, "", "", List.of())),
+                "simulated IO failure");
+        settings.syncAndPruneMaps(List.of("test_mode"), partialFailed);
+        assertTrue(settings.maps.containsKey("station_a"));
+        assertTrue(settings.maps.containsKey("station_b"), "failed discovery must not prune existing maps");
+        assertEquals("My Custom Map", settings.maps.get("station_a").displayName);
+        assertEquals(List.of("station_a", "station_b"), mode.allowedMaps,
+                "failed discovery must not prune mode allowedMaps");
+
+        // 2) Scan exception returns non-authoritative failed result
+        var thrownScan = SREIntegration.discoverFromDiskSnapshot(
+                () -> { throw new RuntimeException("disk error"); },
+                () -> null,
+                id -> id);
+        assertFalse(thrownScan.authoritative());
+        settings.syncAndPruneMaps(List.of("test_mode"), thrownScan);
+        assertEquals(2, settings.maps.size());
+
+        // 3) Per-map metadata error keeps that map ID and still produces an authoritative snapshot
+        var metadataErrorScan = SREIntegration.discoverFromDiskSnapshot(
+                () -> List.of("station_a", "broken_meta_map"),
+                () -> null,
+                id -> {
+                    if ("broken_meta_map".equals(id)) throw new IllegalStateException("bad metadata");
+                    return "Station A";
+                });
+        assertTrue(metadataErrorScan.authoritative());
+        assertTrue(metadataErrorScan.maps().containsKey("broken_meta_map"));
+        assertTrue(metadataErrorScan.maps().containsKey("station_a"));
+
+        // 4) Authoritative empty directory scan still prunes orphan maps and allowedMaps
+        var emptyAuthoritative = SREIntegration.discoverFromDiskSnapshot(
+                List::of, () -> null, id -> id);
+        assertTrue(emptyAuthoritative.authoritative());
+        assertTrue(emptyAuthoritative.maps().isEmpty());
+        assertTrue(settings.syncAndPruneMaps(List.of("test_mode"), emptyAuthoritative));
+        assertTrue(settings.maps.isEmpty(), "authoritative empty scan should still prune removed maps");
+        assertTrue(mode.allowedMaps.isEmpty());
+    }
+
+    @Test
+    void overflowMapPoolOf65CapsCleanlyTo64AndRotatesWhile64StaysIntact() {
+        List<String> maps64 = java.util.stream.IntStream.range(0, 64).mapToObj(i -> "map_" + i).toList();
+        List<String> maps65 = java.util.stream.IntStream.range(0, 65).mapToObj(i -> "map_" + i).toList();
+
+        // 64 maps stay intact in exact configured order
+        List<String> kept64 = com.habitrain.core.vote.ModeMapVoteOrchestrator.capCandidatesToVoteLimit(maps64, 64, 0);
+        assertEquals(maps64, kept64);
+
+        // 65 maps cap cleanly to 64 on first vote and rotate map_64 into the next vote
+        List<String> firstVote = com.habitrain.core.vote.ModeMapVoteOrchestrator.capCandidatesToVoteLimit(maps65, 64, 0);
+        assertEquals(64, firstVote.size());
+        assertEquals("map_0", firstVote.getFirst());
+        assertEquals("map_63", firstVote.getLast());
+
+        List<String> secondVote = com.habitrain.core.vote.ModeMapVoteOrchestrator.capCandidatesToVoteLimit(maps65, 64, 64);
+        assertEquals(64, secondVote.size());
+        assertEquals("map_64", secondVote.getFirst());
+        assertTrue(secondVote.contains("map_64"), "overflow map must rotate into subsequent votes");
+        assertEquals(64, new java.util.HashSet<>(secondVote).size(), "capped candidates must be unique");
+    }
 }

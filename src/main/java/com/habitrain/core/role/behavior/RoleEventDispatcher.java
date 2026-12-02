@@ -747,23 +747,36 @@ public final class RoleEventDispatcher {
             if (!inScope(e, level)) {
                 continue;
             }
-            int interval = tickIntervalOf(e);
-            if (interval > 1 && (tick % interval) != 0) {
-                continue;
-            }
-            RoleHookContext ctx = ctxBroadcast(e, level);
-            invoke(e, "onServerTick",
-                    () -> ((RoleTickHooks) e.callback()).onServerTick(server, ctx));
+            invokeTick(e, tick, server, level);
         }
     }
 
-    /** Reads a tick hook's scheduling tier, clamped to at least 1. */
-    private static int tickIntervalOf(ManagedHookEntry e) {
-        if (e.callback() instanceof RoleTickHooks hooks) {
-            int interval = hooks.tickInterval();
-            return interval < 1 ? 1 : interval;
+    /** Evaluates tickInterval() and onServerTick() inside the same circuit-breaker & failure isolation. */
+    private void invokeTick(ManagedHookEntry e, long tick, MinecraftServer server, @Nullable ServerLevel level) {
+        refreshCircuits();
+        HookCircuit circuit = circuit(e);
+        if (circuit.isBroken()) {
+            return;
         }
-        return 1;
+        long start = System.nanoTime();
+        try {
+            if (!(e.callback() instanceof RoleTickHooks hooks)) {
+                return;
+            }
+            int rawInterval = hooks.tickInterval();
+            int interval = rawInterval < 1 ? 1 : rawInterval;
+            if (interval > 1 && (tick % interval) != 0) {
+                return;
+            }
+            RoleHookContext ctx = ctxBroadcast(e, level);
+            hooks.onServerTick(server, ctx);
+            circuit.recordSuccess(System.nanoTime() - start);
+        } catch (Throwable t) {
+            com.habitrain.core.internal.FailurePolicy.rethrowIfFatal(t);
+            circuit.recordFailure(System.nanoTime() - start);
+            LOGGER.error("Hook onServerTick for {} failed (provider={}, entry={})",
+                    e.role(), e.providerId(), e.entryId(), t);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -878,9 +891,8 @@ public final class RoleEventDispatcher {
 
         OnGameEnd.EVENT.register((level, gameWorldComponent) -> {
             WinPatch pendingWin = lastAppliedWinPatch;
-            lastAppliedWinPatch = null;
-            if (pendingWin != null && pendingWin.op() != WinPatchOp.NO_CHANGE
-                    && pendingWin.op() != WinPatchOp.DECLARE_FACTION_WIN) {
+            if (pendingWin != null && !isPostStatsWinnerPatch(pendingWin) && hasWinnerListMutations(pendingWin)) {
+                lastAppliedWinPatch = null;
                 applyCustomWinners(level, pendingWin);
             }
         });
@@ -1106,6 +1118,40 @@ public final class RoleEventDispatcher {
      * including {@code RoleUtils.customWinnerWin} / {@code CustomWinnerID} for SRE
      * roles that resolve from {@link WinPatch#customId()}.
      */
+    /** True when a folded WinPatch carries player-level winner mutations (including additive winners on a faction win). */
+    public static boolean hasWinnerListMutations(@Nullable WinPatch patch) {
+        if (patch == null || patch.op() == WinPatchOp.NO_CHANGE) return false;
+        if (patch.op() == WinPatchOp.DECLARE_FACTION_WIN) {
+            return !patch.winners().isEmpty();
+        }
+        return true;
+    }
+
+    /**
+     * True when the patch mutates player winners relative to upstream's baseline faction winners,
+     * so it must be applied AFTER {@code GameMode#recordWinStats} populates baseline faction wins.
+     */
+    public static boolean isPostStatsWinnerPatch(@Nullable WinPatch patch) {
+        if (patch == null || patch.winners().isEmpty()) return false;
+        return switch (patch.op()) {
+            case ADD_WINNER, REMOVE_WINNER, DECLARE_FACTION_WIN -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Applies any pending post-stats winner list mutation (e.g. additive winners folded onto
+     * {@code DECLARE_FACTION_WIN}) after baseline faction winners have been written to roundEnd.
+     */
+    public void applyPendingPostStatsWinPatch(@Nullable ServerLevel level) {
+        WinPatch pending = lastAppliedWinPatch;
+        if (pending == null || !isPostStatsWinnerPatch(pending)) {
+            return;
+        }
+        lastAppliedWinPatch = null;
+        applyCustomWinners(level, pending);
+    }
+
     private static GameUtils.WinStatus applyWinPatch(@Nullable ServerLevel level, @Nullable WinPatch patch) {
         if (patch == null || patch.op() == WinPatchOp.NO_CHANGE) {
             return GameUtils.WinStatus.NOT_MODIFY;
@@ -1121,7 +1167,12 @@ public final class RoleEventDispatcher {
                 }
                 yield GameUtils.WinStatus.CUSTOM;
             }
-            case DECLARE_FACTION_WIN -> factionStatus(patch.faction());
+            case DECLARE_FACTION_WIN -> {
+                if (!patch.winners().isEmpty()) {
+                    lastAppliedWinPatch = patch;
+                }
+                yield factionStatus(patch.faction());
+            }
             case NO_CHANGE -> GameUtils.WinStatus.NOT_MODIFY;
         };
     }
@@ -1169,7 +1220,7 @@ public final class RoleEventDispatcher {
                         }
                     }
                 }
-                case ADD_WINNER -> {
+                case ADD_WINNER, DECLARE_FACTION_WIN -> {
                     for (UUID id : patch.winners()) {
                         if (id != null) {
                             if (!roundEnd.CustomWinnerPlayers.contains(id)) {

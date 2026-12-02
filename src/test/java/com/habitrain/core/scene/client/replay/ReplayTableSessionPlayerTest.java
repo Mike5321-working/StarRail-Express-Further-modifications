@@ -445,4 +445,100 @@ class ReplayTableSessionPlayerTest {
         assertNotNull(api.getMethod("openNearbyTableExport", net.minecraft.client.gui.screens.Screen.class));
         assertNotNull(api.getMethod("openNearbyTablePreview", net.minecraft.client.gui.screens.Screen.class));
     }
+
+    @Test
+    void dynamicWorldCacheDistinguishesReplaysDifferingOnlyAtUnsampledDeltaIndexAndOrigin() {
+        ReplayDioramaMesh.reset();
+        var bounds = new SceneBounds(0, 0, 0, 16, 16, 16);
+        var shiftedOrigin = new SceneBounds(1, 0, 0, 17, 16, 16);
+        short[] cells = new short[4096];
+        List<String> palette = List.of("minecraft:air", "minecraft:stone");
+        var section = new SceneAssetCodec.SectionData(0, 0, 0, palette, cells, null, null);
+        var asset = new SceneAssetCodec.AssetData(1, "minecraft:overworld", bounds, "c".repeat(64), List.of(section));
+
+        var first = new ReplayBlockDelta(10, 1, 1, 1, "minecraft:stone", ReplayBlockDelta.REASON_WALL_PLACE);
+        var middle = new ReplayBlockDelta(30, 3, 1, 1, "minecraft:stone", ReplayBlockDelta.REASON_WALL_PLACE);
+        var last = new ReplayBlockDelta(50, 5, 1, 1, "minecraft:stone", ReplayBlockDelta.REASON_WALL_PLACE);
+
+        // Differ ONLY at index 1 (never sampled by legacy first/mid/last 3-point signature!)
+        List<ReplayBlockDelta> round1 = List.of(
+                first,
+                new ReplayBlockDelta(20, 2, 1, 1, "minecraft:oak_door[open=true]", ReplayBlockDelta.REASON_DOOR_TOGGLE),
+                middle,
+                new ReplayBlockDelta(40, 4, 1, 1, "minecraft:glass", ReplayBlockDelta.REASON_WALL_PLACE),
+                last
+        );
+        List<ReplayBlockDelta> round2 = List.of(
+                first,
+                new ReplayBlockDelta(20, 2, 1, 1, "minecraft:oak_door[open=false]", ReplayBlockDelta.REASON_DOOR_TOGGLE),
+                middle,
+                new ReplayBlockDelta(40, 4, 1, 1, "minecraft:glass", ReplayBlockDelta.REASON_WALL_PLACE),
+                last
+        );
+
+        assertNotEquals(
+                ReplayDioramaMesh.dynamicCacheKey(asset, bounds, round1),
+                ReplayDioramaMesh.dynamicCacheKey(asset, bounds, round2),
+                "Cache key must hash every delta entry, not just first/mid/last");
+        assertNotEquals(
+                ReplayDioramaMesh.dynamicCacheKey(asset, bounds, round1),
+                ReplayDioramaMesh.dynamicCacheKey(asset, shiftedOrigin, round1),
+                "Cache key must include origin bounds");
+
+        var dyn1 = ReplayDioramaMesh.prepareDynamic(asset, bounds, round1);
+        var dyn2 = ReplayDioramaMesh.prepareDynamic(asset, bounds, round2);
+        assertNotSame(dyn1, dyn2);
+        long doorPos = round1.get(1).posKey();
+        assertEquals("minecraft:oak_door[open=true]", dyn1.resolveAt(25).get(doorPos).stateString());
+        assertEquals("minecraft:oak_door[open=false]", dyn2.resolveAt(25).get(doorPos).stateString());
+    }
+
+    @Test
+    void preparingSessionKeepsPreparingBarrierAcrossControlsUntilBeginAt() {
+        UUID roundId = UUID.randomUUID();
+        UUID follow = UUID.randomUUID();
+        int duration = 600;
+        ReplayBoardSessionState prep = ReplayBoardSessionState.preparing(
+                roundId, true, 0.0, 1.0f, false, null, false, true);
+        assertTrue(prep.preparing());
+        assertTrue(prep.active());
+
+        // SEEK, SET_SPEED, PAUSE, STEP, PLAY during preparing MUST keep preparing=true and freeze clock
+        ReplayBoardSessionState afterSeek = prep.applyControl(
+                ReplayBoardSessionState.Action.SEEK, 100L, duration, 120.0, 1.0f, null, false);
+        assertTrue(afterSeek.preparing(), "SEEK during preparing must not end sync wait");
+        assertEquals(120.0, afterSeek.anchorReplayTick(), 1e-6);
+
+        ReplayBoardSessionState afterSpeed = afterSeek.applyControl(
+                ReplayBoardSessionState.Action.SET_SPEED, 110L, duration, 0.0, 2.0f, null, false);
+        assertTrue(afterSpeed.preparing(), "SET_SPEED during preparing must not end sync wait");
+        assertEquals(2.0f, afterSpeed.speed(), 1e-6f);
+
+        ReplayBoardSessionState afterStep = afterSpeed.applyControl(
+                ReplayBoardSessionState.Action.STEP, 115L, duration, 30.0, 2.0f, null, false);
+        assertTrue(afterStep.preparing(), "STEP during preparing must not end sync wait");
+        assertEquals(150.0, afterStep.anchorReplayTick(), 1e-6);
+
+        ReplayBoardSessionState afterFollow = afterStep.applyControl(
+                ReplayBoardSessionState.Action.SET_FOLLOW, 120L, duration, 0.0, 2.0f, follow, false);
+        assertTrue(afterFollow.preparing());
+        assertEquals(follow, afterFollow.followPlayerUuid());
+
+        // Clock remains frozen at 150.0 regardless of advancing game time while still preparing
+        assertEquals(150.0, afterFollow.currentReplayTick(999L, 0.5f, duration), 1e-6);
+
+        // Once the last waiting member confirms, beginAt transitions cleanly to active playback with pending settings
+        ReplayBoardSessionState started = afterFollow.beginAt(1000L, duration);
+        assertFalse(started.preparing());
+        assertTrue(started.active());
+        assertEquals(150.0, started.currentReplayTick(1000L, 0.0f, duration), 1e-6);
+        assertEquals(170.0, started.currentReplayTick(1010L, 0.0f, duration), 1e-6); // 10 ticks * 2.0x
+
+        // END_TO_IDLE during preparing explicitly cancels the preparing session
+        ReplayBoardSessionState cancelled = afterFollow.applyControl(
+                ReplayBoardSessionState.Action.END_TO_IDLE, 125L, duration, 0.0, 1.0f, null, false);
+        assertTrue(cancelled.endedToIdle());
+        assertFalse(cancelled.preparing());
+        assertFalse(cancelled.active());
+    }
 }

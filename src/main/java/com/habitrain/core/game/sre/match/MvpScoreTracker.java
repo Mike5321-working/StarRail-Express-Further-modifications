@@ -54,6 +54,8 @@ public final class MvpScoreTracker {
             return;
         }
         initialized = true;
+        // 在上游角色分配与公开 MatchEvents.STARTED 之前清空上一局残留的结算状态。
+        io.wifi.starrailexpress.event.OnGameInitialized.EVENT.register(GameEndTransitionCoordinator::onGameStarted);
         OnGameStarted.EVENT.register(MvpScoreTracker::beginRound);
         ServerTickEvents.END_SERVER_TICK.register(MvpScoreTracker::tick);
     }
@@ -67,7 +69,6 @@ public final class MvpScoreTracker {
         if (level == null) {
             return;
         }
-        GameEndTransitionCoordinator.onGameStarted(level);
         long startWorldTick = 0L;
         try {
             SREGameTimeComponent time = SREGameTimeComponent.KEY.get(level);

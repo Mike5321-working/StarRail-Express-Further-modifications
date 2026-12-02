@@ -228,6 +228,38 @@ public final class DroneRules {
         return new BatterySwapResult(true, MAX_BATTERY, spareBatteriesInInventory - 1);
     }
 
+    public enum MagneticSwapStep {
+        CONTINUE,
+        ABORTED,
+        COMMITTED
+    }
+
+    /**
+     * Evaluates whether a magnetic battery swap may begin. Starting the swap NEVER consumes
+     * a spare battery; consumption happens atomically when the swap finishes.
+     */
+    public static boolean canStartMagneticBatterySwap(int currentBattery, int spareBatteriesInInventory, boolean inCloseRange) {
+        return inCloseRange && spareBatteriesInInventory > 0 && clampBattery(currentBattery) < MAX_BATTERY;
+    }
+
+    /**
+     * Advances one tick of an in-progress magnetic battery swap.
+     *
+     * <p>Interruption (leaving close range, losing spare batteries, meeting stow, disconnect)
+     * aborts without consuming a battery; only reaching {@code remainingTicks <= 0} consumes
+     * one battery atomically with full recharge.
+     */
+    public static MagneticSwapStep stepMagneticBatterySwap(
+            int remainingTicksAfterDecrement,
+            boolean withinSwapRange,
+            int spareBatteriesInInventory
+    ) {
+        if (!withinSwapRange || spareBatteriesInInventory <= 0) {
+            return MagneticSwapStep.ABORTED;
+        }
+        return remainingTicksAfterDecrement <= 0 ? MagneticSwapStep.COMMITTED : MagneticSwapStep.CONTINUE;
+    }
+
     public static boolean canPulseScan(int battery, int cooldownTicks) {
         return !isLowBattery(battery) && battery >= PULSE_SCAN_COST && cooldownTicks <= 0;
     }

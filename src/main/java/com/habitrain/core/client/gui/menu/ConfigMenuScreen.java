@@ -97,6 +97,7 @@ public class ConfigMenuScreen extends Screen {
     private final Screen parent;
     private final AccessMode accessMode;
     private final boolean remoteEditable;
+    private String sceneMapKey = "";
     private int topTab = TOP_IN_GAME;
     private int subTab;
 
@@ -147,6 +148,7 @@ public class ConfigMenuScreen extends Screen {
     protected void init() {
         super.init();
         com.habitrain.core.client.gui.scene.SceneOriginPlacementController.getInstance().reset();
+        ConfigUpdateContext.activate(updateSession());
         ConfigManager.getInstance().beginClientEditing();
         rebuildSubBars();
         idiotVisuals = addRenderableWidget(net.minecraft.client.gui.components.Button.builder(
@@ -213,7 +215,7 @@ public class ConfigMenuScreen extends Screen {
         screen.subTab = 3;
         screen.pendingSceneSession = new PendingSceneSession(
                 editorMapKey, editorBackgroundId, runtimeMapKey, selectionMapKey, profile, selection, descriptor);
-        ConfigUpdateContext.setCurrentSceneMapKey(editorMapKey);
+        screen.setSceneMapKey(editorMapKey);
         return screen;
     }
 
@@ -270,8 +272,25 @@ public class ConfigMenuScreen extends Screen {
         return remoteEditable;
     }
 
-    public void saveConfigNow() {
-        com.habitrain.core.client.config.ClientConfigSubmission.show(ConfigManager.getInstance().save());
+    public ConfigUpdateContext.Session updateSession() {
+        return new ConfigUpdateContext.Session(configUpdateScope(), sceneMapKey);
+    }
+
+    public String sceneMapKey() {
+        return sceneMapKey;
+    }
+
+    public void setSceneMapKey(String mapKey) {
+        this.sceneMapKey = mapKey == null ? "" : mapKey.trim();
+        ConfigUpdateContext.activate(updateSession());
+    }
+
+    public com.habitrain.core.config.ConfigSaveResult saveConfigNow() {
+        ConfigUpdateContext.Session session = updateSession();
+        ConfigUpdateContext.activate(session);
+        var result = ConfigManager.getInstance().save(session.scope(), session.sceneMapKey());
+        com.habitrain.core.client.config.ClientConfigSubmission.show(result);
+        return result;
     }
 
     /** Dedicated map profile editor changed values also shown by the inline vote page. */
@@ -628,7 +647,7 @@ public class ConfigMenuScreen extends Screen {
         Minecraft.getInstance().setScreen(parent);
     }
 
-    private ConfigUpdateScope configUpdateScope() {
+    public ConfigUpdateScope configUpdateScope() {
         return switch (accessMode) {
             case FULL -> ConfigUpdateScope.FULL_MOD_MENU;
             case TASK_SETTINGS_ONLY -> ConfigUpdateScope.BACKPACK_TASKS;

@@ -539,6 +539,7 @@ public final class ReplayBoardService {
         ReplayBoardSessionState updated = current.applyControl(
                 packet.action(), now, duration, packet.value(), packet.speed(), packet.followPlayerUuid(), packet.flag());
         if (updated.endedToIdle()) {
+            ReplayArchiveService.cancelPreparing(marker);
             marker.setSession(null);
             broadcastSession(player.serverLevel(), pos, null);
         } else {
@@ -594,8 +595,7 @@ public final class ReplayBoardService {
 
         MinecraftServer owner = server;
         UUID recipient = p.getUUID();
-        boolean admin = p.hasPermissions(4)
-                || (!owner.isDedicatedServer() && owner.isSingleplayerOwner(p.getGameProfile()));
+        boolean admin = isAdmin(owner, p);
         if (!ReplayArchiveService.canExportVoice(source.packet.replay(), recipient, admin)
                 || source.voice.bytes.length == 0 || !ServerPlayNetworking.canSend(p, VoiceExportAccessS2C.TYPE)) {
             ServerPlayNetworking.send(p, new ReplayVoiceChunkS2C(packet.roundId(), 0, 0, new byte[0]));
@@ -604,10 +604,25 @@ public final class ReplayBoardService {
         if (PENDING_VOICE.containsKey(recipient) || VOICE_TRANSFERS.containsKey(recipient)
                 || PENDING_VOICE.size() + VOICE_TRANSFERS.size() >= MAX_PENDING || voiceWorker == null) return;
         if (admin) {
-            enqueueVoice(recipient, packet.board(), source, source.voice.bytes);
+            enqueueVoice(recipient, packet.board(), source, source.voice.bytes, true);
             return;
         }
         PENDING_VOICE.put(recipient, new VoiceWork(owner, p, packet.board().immutable(), source));
+    }
+
+    private static boolean isAdmin(MinecraftServer owner, ServerPlayer p) {
+        return owner != null && p != null && (p.hasPermissions(4)
+                || (!owner.isDedicatedServer() && owner.isSingleplayerOwner(p.getGameProfile())));
+    }
+
+    enum PrivilegedVoiceDecision { CONTINUE, REBUILD_SCOPED, DROP_AND_EMPTY }
+
+    static PrivilegedVoiceDecision evaluatePrivilegedVoiceDelivery(
+            boolean privilegedVoice, boolean currentlyAdmin, boolean canExportAsNonAdmin) {
+        if (!privilegedVoice || currentlyAdmin) {
+            return PrivilegedVoiceDecision.CONTINUE;
+        }
+        return canExportAsNonAdmin ? PrivilegedVoiceDecision.REBUILD_SCOPED : PrivilegedVoiceDecision.DROP_AND_EMPTY;
     }
 
     private static void prepareNextVoice() {
@@ -653,15 +668,15 @@ public final class ReplayBoardService {
             if (voice == null || voice.length == 0) {
                 ServerPlayNetworking.send(player, new ReplayVoiceChunkS2C(source.packet.replay().roundId(), 0, 0, new byte[0]));
             } else {
-                enqueueVoice(recipient, board, source, voice);
+                enqueueVoice(recipient, board, source, voice, false);
             }
         }
     }
 
-    private static void enqueueVoice(UUID recipient, BlockPos board, Published source, byte[] voice) {
+    private static void enqueueVoice(UUID recipient, BlockPos board, Published source, byte[] voice, boolean privilegedVoice) {
         long inFlight = VOICE_TRANSFERS.values().stream().mapToLong(transfer -> transfer.voice.length).sum();
         if (inFlight + voice.length <= MAX_VOICE_TRANSFER_BYTES) {
-            VOICE_TRANSFERS.put(recipient, new Transfer(board, source, voice));
+            VOICE_TRANSFERS.put(recipient, new Transfer(board, source, voice, privilegedVoice));
         }
     }
 
@@ -702,6 +717,25 @@ public final class ReplayBoardService {
                     || !accessible(player, t.board)) {
                 iterator.remove();
                 continue;
+            }
+            if (t.voice != null && t.privilegedVoice) {
+                PrivilegedVoiceDecision decision = evaluatePrivilegedVoiceDelivery(
+                        true,
+                        isAdmin(s, player),
+                        ReplayArchiveService.canExportVoice(t.round.packet.replay(), entry.getKey(), false));
+                if (decision != PrivilegedVoiceDecision.CONTINUE) {
+                    iterator.remove();
+                    if (decision == PrivilegedVoiceDecision.REBUILD_SCOPED
+                            && voiceWorker != null
+                            && !PENDING_VOICE.containsKey(entry.getKey())
+                            && PENDING_VOICE.size() + VOICE_TRANSFERS.size() < MAX_PENDING) {
+                        PENDING_VOICE.put(entry.getKey(), new VoiceWork(s, player, t.board, t.round));
+                    } else if (ServerPlayNetworking.canSend(player, ReplayVoiceChunkS2C.TYPE)) {
+                        ServerPlayNetworking.send(player, new ReplayVoiceChunkS2C(
+                                t.round.packet.replay().roundId(), 0, 0, new byte[0]));
+                    }
+                    continue;
+                }
             }
             if (t.voice != null && TRANSFERS.containsKey(entry.getKey())) continue;
             if (t.ready == null) {
@@ -747,13 +781,14 @@ public final class ReplayBoardService {
         final Published round;
         final int[] indices;
         final @Nullable byte[] voice;
+        final boolean privilegedVoice;
         Long ready;
         int cursor, offset, batchFragments;
         Transfer(BlockPos board, Published round, int[] indices) {
-            this.board = board.immutable(); this.round = round; this.indices = indices; this.voice = null;
+            this.board = board.immutable(); this.round = round; this.indices = indices; this.voice = null; this.privilegedVoice = false;
         }
-        Transfer(BlockPos board, Published round, byte[] voice) {
-            this.board = board.immutable(); this.round = round; this.indices = null; this.voice = voice;
+        Transfer(BlockPos board, Published round, byte[] voice, boolean privilegedVoice) {
+            this.board = board.immutable(); this.round = round; this.indices = null; this.voice = voice; this.privilegedVoice = privilegedVoice;
         }
 
         int prepareSectionBatch() {

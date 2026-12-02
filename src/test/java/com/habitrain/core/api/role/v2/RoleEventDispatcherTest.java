@@ -797,6 +797,48 @@ class RoleEventDispatcherTest {
         assertEquals(List.of(winner), fold.patch().winners());
     }
 
+    @Test
+    void throwingTickIntervalIsIsolatedAndHealthyTickStillRuns() {
+        RoleKey healthyRole = RoleKey.of("habitrain_core", "healthy_tick_role");
+        AtomicInteger brokenIntervalCalls = new AtomicInteger();
+        AtomicInteger healthyTickCalls = new AtomicInteger();
+
+        RoleHookRegistry.INSTANCE.register(ROLE, RoleScope.HOLDER, "bad_provider", "bad_tick",
+                PatchPriority.NORMAL, RoleHooks.builder().tick(new com.habitrain.core.api.role.v2.behavior.RoleTickHooks() {
+                    @Override
+                    public int tickInterval() {
+                        brokenIntervalCalls.incrementAndGet();
+                        throw new IllegalStateException("bad tickInterval");
+                    }
+
+                    @Override
+                    public void onServerTick(net.minecraft.server.MinecraftServer server, RoleHookContext ctx) {
+                        throw new AssertionError("onServerTick must not run when tickInterval throws");
+                    }
+                }).build());
+        RoleHookRegistry.INSTANCE.register(healthyRole, RoleScope.HOLDER, "good_provider", "good_tick",
+                PatchPriority.NORMAL, RoleHooks.builder().tick(new com.habitrain.core.api.role.v2.behavior.RoleTickHooks() {
+                    @Override
+                    public int tickInterval() {
+                        return 1;
+                    }
+
+                    @Override
+                    public void onServerTick(net.minecraft.server.MinecraftServer server, RoleHookContext ctx) {
+                        healthyTickCalls.incrementAndGet();
+                    }
+                }).build());
+
+        for (int i = 0; i < 8; i++) {
+            RoleEventDispatcher.INSTANCE.dispatchServerTickAll(null);
+        }
+
+        assertEquals(5, brokenIntervalCalls.get(),
+                "throwing tickInterval must count against the circuit breaker and trip after 5 failures");
+        assertEquals(8, healthyTickCalls.get(),
+                "a healthy tick provider must still receive every tick when another provider's tickInterval throws");
+    }
+
     // ------------------------------------------------------------------
     // helpers
     // ------------------------------------------------------------------

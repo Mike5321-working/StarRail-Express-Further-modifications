@@ -56,7 +56,15 @@ public class ConfigManager implements ConfigQueryService, SceneConfigBridge {
     }
 
     @FunctionalInterface
-    public interface ClientSaveHandler { ConfigSaveResult submit(String baseJson, String draftJson, long baseRevision); }
+    public interface ClientSaveHandler {
+        ConfigSaveResult submit(String baseJson, String draftJson, long baseRevision);
+
+        default ConfigSaveResult submit(String baseJson, String draftJson, long baseRevision,
+                                        @Nullable com.habitrain.core.network.ConfigUpdateScope scope,
+                                        @Nullable String sceneMapKey) {
+            return submit(baseJson, draftJson, baseRevision);
+        }
+    }
     public static void setClientSaveHandler(ClientSaveHandler handler) { clientSaveHandler = handler; }
     private ClientConfigSession currentClientSession() {
         return clientThreadIds.contains(Thread.currentThread().threadId()) ? sharedClientSession : null;
@@ -246,13 +254,18 @@ public class ConfigManager implements ConfigQueryService, SceneConfigBridge {
     }
 
     public ConfigSaveResult save() {
+        return save(null, null);
+    }
+
+    public ConfigSaveResult save(@Nullable com.habitrain.core.network.ConfigUpdateScope scope,
+                                 @Nullable String sceneMapKey) {
         ClientConfigSession session = currentClientSession();
         if (session != null) {
             String json = store.toJsonString(session.draft);
             ConfigSaveResult result;
             if (session.remote) {
                 result = clientSaveHandler == null ? ConfigSaveResult.failed("服务器配置提交器未就绪")
-                        : clientSaveHandler.submit(session.baseJson, json, session.baseRevision);
+                        : clientSaveHandler.submit(session.baseJson, json, session.baseRevision, scope, sceneMapKey);
             } else {
                 if (json.equals(session.baseJson)) return ConfigSaveResult.unchanged();
                 result = store.save(session.draft) ? ConfigSaveResult.saved() : ConfigSaveResult.failed("本地配置写入失败，草稿已保留");
@@ -349,7 +362,7 @@ public class ConfigManager implements ConfigQueryService, SceneConfigBridge {
                 com.habitrain.core.network.ConfigUpdateAccessPolicy.validateAdminSceneMapKeys(before, next, scope, allowed);
             }
             boolean mayRetryAll = scope == com.habitrain.core.network.ConfigUpdateScope.FULL_MOD_MENU;
-            if (next.equals(before)) return applyRuntimeModules(EnumSet.noneOf(RuntimeModule.class), mayRetryAll, false);
+            if (ConfigPatch.equalsPreservingOrder(before, next)) return applyRuntimeModules(EnumSet.noneOf(RuntimeModule.class), mayRetryAll, false);
             ConfigRepository candidate = new ConfigRepository();
             if (!sync.loadFromJsonObject(candidate, next, true)) return ConfigSaveResult.failed("配置字段无效");
             ConfigRepository prepared = candidate.copy();
@@ -788,6 +801,16 @@ public class ConfigManager implements ConfigQueryService, SceneConfigBridge {
         return changed;
     }
 
+    public boolean syncAndPruneMaps(java.util.Collection<String> modeIds,
+                                    SREIntegration.MapDiscoveryResult discovery) {
+        ModeMapVoteSettings s = repository().getModeMapVote();
+        boolean changed = s.syncAndPruneMaps(modeIds, discovery);
+        if (changed) {
+            markDirty();
+        }
+        return changed;
+    }
+
     public boolean removeMap(String mapId) {
         ModeMapVoteSettings s = repository().getModeMapVote();
         boolean changed = s.removeMap(mapId);
@@ -798,10 +821,10 @@ public class ConfigManager implements ConfigQueryService, SceneConfigBridge {
     }
 
     public boolean refreshFromUpstreamMaps(@Nullable MinecraftServer server, boolean autoSave) {
-        var discovered = SREIntegration.discoverServerMaps(server);
+        var discovery = SREIntegration.discoverServerMapsResult(server);
         boolean changed = syncAndPruneMaps(
                 com.habitrain.core.api.GameModeRegistry.getAllIds(),
-                discovered);
+                discovery);
         if (changed && autoSave) {
             save();
         }

@@ -2,6 +2,7 @@ package com.habitrain.core.role.config;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.habitrain.core.role.extension.ManagedRoleEntry;
@@ -60,6 +61,7 @@ public final class RoleExtensionConfigService {
     private @Nullable Path lastLoadedPath;
     private long lastLoadedMtime = Long.MIN_VALUE;
     private long lastLoadedSize = -1L;
+    private volatile boolean loadedFromDisk;
 
     /** 配置修订号；每次门控可能变化时自增（只增不减）。 */
     public long revision() {
@@ -241,21 +243,22 @@ public final class RoleExtensionConfigService {
             return;
         }
         try (InputStreamReader reader = new InputStreamReader(new FileInputStream(target), StandardCharsets.UTF_8)) {
-            JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
-            JsonObject sectionJson = root.has("roleExtensionsV2")
-                    ? root.getAsJsonObject("roleExtensionsV2") : root;
-            RoleExtensionConfigSection parsed = parse(sectionJson);
+            JsonElement parsedRoot = JsonParser.parseReader(reader);
+            RoleExtensionConfigSection parsed = parseValidatedRoot(parsedRoot);
             this.section = parsed;
+            this.loadedFromDisk = true;
             recordFileStamp(target.toPath());
             LOGGER.info("已加载角色扩展配置: enabled={}, providers={}, entries={}, winners={}",
                     parsed.isEnabled(), parsed.providers().size(), parsed.entries().size(),
                     parsed.conflictWinners().size());
         } catch (Exception e) {
-            LOGGER.error("加载角色扩展配置失败，使用默认值", e);
-            this.section = RoleExtensionConfigSection.createDefault();
+            LOGGER.error("加载角色扩展配置失败，保留安全配置并隔离损坏文件", e);
+            if (!loadedFromDisk) {
+                this.section = RoleExtensionConfigSection.createDefault();
+            }
             lastLoadedPath = null;
             if (renameCorrupt(target)) {
-                // Original corrupt file preserved under a .corrupt.* name; write defaults atomically.
+                // Original corrupt file preserved under a .corrupt.* name; write current valid/default section atomically.
                 save();
             } else {
                 // Preserve the corrupt file as-is; never silently overwrite the evidence.
@@ -330,6 +333,7 @@ public final class RoleExtensionConfigService {
                     Files.move(tmp, targetPath, StandardCopyOption.REPLACE_EXISTING);
                 }
                 lastSaveError = null;
+                loadedFromDisk = true;
                 recordFileStamp(targetPath);
             } finally {
                 Files.deleteIfExists(tmp);
@@ -376,27 +380,23 @@ public final class RoleExtensionConfigService {
      * {@link RuntimeException} on unparsable JSON.
      */
     public static RoleExtensionConfigSection parseSection(String json) {
-        JsonObject root = JsonParser.parseString(com.habitrain.core.config.JsonInputLimits.check(json)).getAsJsonObject();
-        JsonObject sectionJson = root.has("roleExtensionsV2")
-                ? root.getAsJsonObject("roleExtensionsV2") : root;
-        return parse(sectionJson);
+        JsonElement parsedRoot = JsonParser.parseString(com.habitrain.core.config.JsonInputLimits.check(json));
+        return parseValidatedRoot(parsedRoot);
     }
 
     /**
      * Applies a {@code roleExtensionsV2} JSON object or a full root (containing
      * {@code roleExtensionsV2}). Returns {@code false} (leaving the section
-     * untouched) when the JSON is unparsable or has no valid section.
+     * untouched) when the JSON is unparsable or has invalid field/version shapes.
      */
     public synchronized boolean applyFromJson(String json) {
         if (json == null || json.isBlank()) {
             return false;
         }
         try {
-            JsonObject root = JsonParser.parseString(com.habitrain.core.config.JsonInputLimits.check(json)).getAsJsonObject();
-            JsonObject sectionJson = root.has("roleExtensionsV2")
-                    ? root.getAsJsonObject("roleExtensionsV2") : root;
-            RoleExtensionConfigSection parsed = parse(sectionJson);
+            RoleExtensionConfigSection parsed = parseSection(json);
             this.section = parsed;
+            this.loadedFromDisk = true;
             // 审核 R-22：门控整体替换，推进修订号使角色目录缓存失效。
             revision++;
             return true;
@@ -406,34 +406,92 @@ public final class RoleExtensionConfigService {
         }
     }
 
+    private static RoleExtensionConfigSection parseValidatedRoot(JsonElement element) {
+        if (element == null || !element.isJsonObject()) {
+            throw new IllegalArgumentException("roleExtensionsV2 root must be a JSON object");
+        }
+        JsonObject root = element.getAsJsonObject();
+        if (root.has("version")) {
+            JsonElement verEl = root.get("version");
+            if (verEl == null || !verEl.isJsonPrimitive() || !verEl.getAsJsonPrimitive().isNumber()) {
+                throw new IllegalArgumentException("roleExtensionsV2 'version' must be a number");
+            }
+            double d = verEl.getAsDouble();
+            int ver = (int) d;
+            if (d != ver || ver < 1 || ver > RoleExtensionConfigSection.VERSION) {
+                throw new IllegalArgumentException("Unsupported roleExtensionsV2 version: " + d);
+            }
+        }
+        JsonObject sectionJson;
+        if (root.has("roleExtensionsV2")) {
+            JsonElement nested = root.get("roleExtensionsV2");
+            if (nested == null || !nested.isJsonObject()) {
+                throw new IllegalArgumentException("'roleExtensionsV2' section must be a JSON object");
+            }
+            sectionJson = nested.getAsJsonObject();
+        } else {
+            sectionJson = root;
+        }
+        return parse(sectionJson);
+    }
+
+    private static boolean requireBoolean(JsonElement el, String fieldName) {
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isBoolean()) {
+            throw new IllegalArgumentException("Field '" + fieldName + "' must be a JSON boolean");
+        }
+        return el.getAsBoolean();
+    }
+
     private static RoleExtensionConfigSection parse(JsonObject o) {
+        if (o == null) {
+            throw new IllegalArgumentException("roleExtensionsV2 section must be a JSON object");
+        }
         RoleExtensionConfigSection s = RoleExtensionConfigSection.createDefault();
         if (o.has("enabled")) {
-            s.setEnabled(o.get("enabled").getAsBoolean());
+            s.setEnabled(requireBoolean(o.get("enabled"), "enabled"));
         }
-        if (o.has("providers") && o.get("providers").isJsonObject()) {
-            for (var e : o.getAsJsonObject("providers").entrySet()) {
-                if (e.getValue().isJsonPrimitive()) {
-                    s.setProviderEnabled(e.getKey(), e.getValue().getAsBoolean());
+        if (o.has("providers")) {
+            JsonElement el = o.get("providers");
+            if (el == null || !el.isJsonObject()) {
+                throw new IllegalArgumentException("Field 'providers' must be a JSON object");
+            }
+            for (var e : el.getAsJsonObject().entrySet()) {
+                if (e.getKey() == null || e.getKey().isBlank()) {
+                    throw new IllegalArgumentException("Field 'providers' contains blank provider key");
                 }
+                s.setProviderEnabled(e.getKey(), requireBoolean(e.getValue(), "providers." + e.getKey()));
             }
         }
-        if (o.has("entries") && o.get("entries").isJsonObject()) {
-            for (var e : o.getAsJsonObject("entries").entrySet()) {
-                if (e.getValue().isJsonPrimitive()) {
-                    s.setEntryEnabled(e.getKey(), e.getValue().getAsBoolean());
+        if (o.has("entries")) {
+            JsonElement el = o.get("entries");
+            if (el == null || !el.isJsonObject()) {
+                throw new IllegalArgumentException("Field 'entries' must be a JSON object");
+            }
+            for (var e : el.getAsJsonObject().entrySet()) {
+                if (e.getKey() == null || e.getKey().isBlank()) {
+                    throw new IllegalArgumentException("Field 'entries' contains blank entry key");
                 }
+                s.setEntryEnabled(e.getKey(), requireBoolean(e.getValue(), "entries." + e.getKey()));
             }
         }
-        if (o.has("conflictWinners") && o.get("conflictWinners").isJsonObject()) {
-            for (var e : o.getAsJsonObject("conflictWinners").entrySet()) {
-                if (e.getValue().isJsonPrimitive()) {
-                    s.setConflictWinner(e.getKey(), e.getValue().getAsString());
+        if (o.has("conflictWinners")) {
+            JsonElement el = o.get("conflictWinners");
+            if (el == null || !el.isJsonObject()) {
+                throw new IllegalArgumentException("Field 'conflictWinners' must be a JSON object");
+            }
+            for (var e : el.getAsJsonObject().entrySet()) {
+                if (e.getKey() == null || e.getKey().isBlank()) {
+                    throw new IllegalArgumentException("Field 'conflictWinners' contains blank target key");
                 }
+                JsonElement val = e.getValue();
+                if (val == null || !val.isJsonPrimitive() || !val.getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("Field 'conflictWinners." + e.getKey() + "' must be a JSON string");
+                }
+                s.setConflictWinner(e.getKey(), val.getAsString());
             }
         }
         if (o.has("allowGlobalHooks")) {
-            s.setAllowGlobalHooks(o.get("allowGlobalHooks").getAsBoolean());
+            s.setAllowGlobalHooks(requireBoolean(o.get("allowGlobalHooks"), "allowGlobalHooks"));
         }
         return s;
     }
@@ -510,6 +568,7 @@ public final class RoleExtensionConfigService {
         this.lastLoadedPath = null;
         this.lastLoadedMtime = Long.MIN_VALUE;
         this.lastLoadedSize = -1L;
+        this.loadedFromDisk = false;
     }
 
     /** Convenience for {@link LinkedHashMap} building in commands. */

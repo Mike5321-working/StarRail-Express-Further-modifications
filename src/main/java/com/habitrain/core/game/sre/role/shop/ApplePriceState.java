@@ -134,6 +134,7 @@ public final class ApplePriceState<K> {
     public String role() { return role; }
     public long settlesAt() { return settlesAt; }
     public long seed() { return seed; }
+    long secretSalt() { return secretSalt; }
     public long revision() { return revision; }
     public boolean settled() { return settled; }
     public Map<Integer, Quote<K>> quotes() { return quotes; }

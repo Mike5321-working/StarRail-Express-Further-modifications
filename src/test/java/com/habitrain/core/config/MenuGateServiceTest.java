@@ -107,4 +107,49 @@ class MenuGateServiceTest {
         assertFalse(MenuGateApi.isEnabled());
         assertFalse(MenuGateService.isBlockedOnDedicated(true, false));
     }
+
+    @Test
+    void structuralCorruptionWithoutBackupPreservesLastGoodGateState() throws Exception {
+        assertTrue(MenuGateService.add("Steve", STEVE.toString()));
+        assertTrue(MenuGateService.isEnabled());
+        Files.deleteIfExists(AtomicJsonFiles.bakPath(file));
+
+        // 1) allowed is not an array (object instead of array)
+        Files.writeString(file, "{\"enabled\": true, \"allowed\": {}}", StandardCharsets.UTF_8);
+        MenuGateService.load();
+        assertTrue(MenuGateService.isEnabled());
+        assertEquals(1, MenuGateService.getAllowed().size());
+        assertEquals(STEVE.toString(), MenuGateService.getAllowed().get(0).getUuid());
+        assertFalse(Files.isRegularFile(file), "结构损坏主档应被隔离");
+
+        // 2) enabled is a non-boolean primitive ("false" string would have been coerced by Gson getAsBoolean!)
+        Files.writeString(file, "{\"enabled\": \"false\", \"allowed\": []}", StandardCharsets.UTF_8);
+        MenuGateService.load();
+        assertTrue(MenuGateService.isEnabled(), "字符串型 enabled 不得关闭门控");
+        assertEquals(1, MenuGateService.getAllowed().size(), "坏档不得清空原允许名单");
+
+        // 3) allowed contains malformed entry (non-object or invalid UUID)
+        Files.writeString(file, "{\"enabled\": true, \"allowed\": [{\"name\": \"Bob\", \"uuid\": \"bad-uuid\"}]}", StandardCharsets.UTF_8);
+        MenuGateService.load();
+        assertTrue(MenuGateService.isEnabled());
+        assertEquals(1, MenuGateService.getAllowed().size());
+        assertEquals(STEVE.toString(), MenuGateService.getAllowed().get(0).getUuid());
+    }
+
+    @Test
+    void structuralCorruptionFallsBackToValidBackup() throws Exception {
+        assertTrue(MenuGateService.add("Steve", STEVE.toString()));
+        // Trigger a second save so .bak contains the valid gate snapshot
+        assertTrue(MenuGateService.save());
+        assertTrue(Files.isRegularFile(AtomicJsonFiles.bakPath(file)));
+
+        // Corrupt primary with syntactically valid JSON but wrong schema
+        Files.writeString(file, "{\"enabled\": \"false\", \"allowed\": \"oops\"}", StandardCharsets.UTF_8);
+        MenuGateService.load();
+
+        assertTrue(MenuGateService.isEnabled());
+        assertEquals(1, MenuGateService.getAllowed().size());
+        assertEquals(STEVE.toString(), MenuGateService.getAllowed().get(0).getUuid());
+        assertTrue(Files.isRegularFile(file), "从 .bak 恢复后应重写有效主档");
+    }
 }

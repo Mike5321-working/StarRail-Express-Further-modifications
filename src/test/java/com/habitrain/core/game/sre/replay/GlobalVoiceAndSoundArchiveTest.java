@@ -87,6 +87,48 @@ class GlobalVoiceAndSoundArchiveTest {
     }
 
     @Test
+    void privilegedVoiceLaneStopsImmediatelyWhenAdminIsRevokedAndTriggersScopedFallback() {
+        var lane = new ReplayArchiveService.TransferLane<String>(4);
+        UUID adminPlayer = UUID.randomUUID();
+        UUID round = UUID.randomUUID();
+        long[] time = {0};
+        var bandwidth = new SceneBandwidthGovernor(() -> time[0], 4_000_000);
+        var sent = new ArrayList<String>();
+        var revoked = new ArrayList<ReplayArchivePackets.Request>();
+        boolean[] stillAdmin = {true};
+
+        var voiceReq = ReplayArchivePackets.Request.voice(round);
+        assertTrue(lane.startOrQueue(adminPlayer, voiceReq, epoch ->
+                assertTrue(lane.installIfCurrent(adminPlayer, epoch,
+                        List.of("raw-chunk-1", "raw-chunk-2", "raw-chunk-3").iterator(), 1024L, true))));
+
+        // First chunk delivers while admin privilege is active
+        lane.drain(id -> true, id -> false, id -> stillAdmin[0], s -> 500_000, s -> false,
+                bandwidth, 500_000, (id, pkt) -> sent.add(pkt), (id, req) -> revoked.add(req));
+        assertEquals(List.of("raw-chunk-1"), sent);
+        assertTrue(revoked.isEmpty());
+
+        // Revoke admin before next chunk becomes ready: remaining raw chunks MUST NOT be sent
+        stillAdmin[0] = false;
+        time[0] = 2_000_000_000L;
+        lane.drain(id -> true, id -> false, id -> stillAdmin[0], s -> 500_000, s -> false,
+                bandwidth, 500_000, (id, pkt) -> sent.add(pkt), (id, req) -> revoked.add(req));
+        assertEquals(List.of("raw-chunk-1"), sent, "remaining raw admin voice chunks must not be sent after revocation");
+        assertEquals(List.of(voiceReq), revoked, "revocation callback must fire to re-issue scoped voice request");
+        assertFalse(lane.hasActive(adminPlayer));
+
+        // Board delivery policy: revoked admin participant rebuilds scoped voice; observer gets dropped with empty payload
+        assertEquals(ReplayBoardService.PrivilegedVoiceDecision.CONTINUE,
+                ReplayBoardService.evaluatePrivilegedVoiceDelivery(false, false, false));
+        assertEquals(ReplayBoardService.PrivilegedVoiceDecision.CONTINUE,
+                ReplayBoardService.evaluatePrivilegedVoiceDelivery(true, true, false));
+        assertEquals(ReplayBoardService.PrivilegedVoiceDecision.REBUILD_SCOPED,
+                ReplayBoardService.evaluatePrivilegedVoiceDelivery(true, false, true));
+        assertEquals(ReplayBoardService.PrivilegedVoiceDecision.DROP_AND_EMPTY,
+                ReplayBoardService.evaluatePrivilegedVoiceDelivery(true, false, false));
+    }
+
+    @Test
     void voiceDeliveryClipsPrivateAudioAtGroupBoundaryAndRejectsObservers() {
         UUID speaker = UUID.randomUUID();
         UUID listener = UUID.randomUUID();
@@ -128,6 +170,56 @@ class GlobalVoiceAndSoundArchiveTest {
         assertEquals(1_500, slices.getFirst().endMs());
         var mix = ReplayCinemaDirector.buildAudioMixPlan(film, voice, film.frames(30), 30, ignored -> false);
         assertTrue(mix.voiceSegments().stream().anyMatch(segment -> speaker.equals(segment.speakerId()) && segment.sourceOffsetSec() == 0.0));
+    }
+
+    @Test
+    void preRollDoesNotCrossChannelGroupOrDistanceBoundaries() {
+        UUID round = UUID.randomUUID();
+        UUID speaker = UUID.randomUUID();
+        UUID groupA = UUID.randomUUID();
+        UUID groupB = UUID.randomUUID();
+        var bounds = new SceneBounds(0, 0, 0, 40, 12, 40);
+        short[] quiet = sine48k(350, 100); // below VAD_PEAK_THRESHOLD(240) & VAD_RMS_THRESHOLD(110)
+        short[] loud = sine48k(350, 12_000);
+        MatchVoiceRecorder.beginTestRound(round, bounds);
+        try {
+            // 1) Pre-roll in private GROUP must NOT leak into following NORMAL_OPEN utterance
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 1_000L, 48f, ChannelMode.GROUP, groupA, quiet);
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 1_020L, 48f, ChannelMode.NORMAL_OPEN, null, loud);
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 1_040L, 48f, ChannelMode.NORMAL_OPEN, null, loud);
+
+            // 2) Pre-roll in groupA must NOT leak into groupB utterance
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 2_000L, 48f, ChannelMode.GROUP, groupA, quiet);
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 2_020L, 48f, ChannelMode.GROUP, groupB, loud);
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 2_040L, 48f, ChannelMode.GROUP, groupB, loud);
+
+            // 3) Pre-roll with same routing IS preserved for smooth breath onset
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 3_000L, 48f, ChannelMode.NORMAL_OPEN, null, quiet);
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 3_020L, 48f, ChannelMode.NORMAL_OPEN, null, loud);
+            MatchVoiceRecorder.recordPcm48kAtMs(round, speaker, 3_040L, 48f, ChannelMode.NORMAL_OPEN, null, loud);
+
+            var voice = ReplayVoiceData.fromBytes(MatchVoiceRecorder.finishRound(round, List.of()));
+            assertEquals(3, voice.utterances().size());
+
+            VoiceUtterance u1 = voice.utterances().get(0);
+            assertEquals(ChannelMode.NORMAL_OPEN, u1.channelMode());
+            assertNull(u1.groupId());
+            assertEquals(1_020L, u1.startMs(), "private group pre-roll must not merge into public utterance");
+            assertEquals(960, u1.sampleCount24k());
+
+            VoiceUtterance u2 = voice.utterances().get(1);
+            assertEquals(ChannelMode.GROUP, u2.channelMode());
+            assertEquals(groupB, u2.groupId());
+            assertEquals(2_020L, u2.startMs(), "groupA pre-roll must not merge into groupB utterance");
+            assertEquals(960, u2.sampleCount24k());
+
+            VoiceUtterance u3 = voice.utterances().get(2);
+            assertEquals(ChannelMode.NORMAL_OPEN, u3.channelMode());
+            assertEquals(3_000L, u3.startMs(), "same-routing pre-roll should still be preserved");
+            assertEquals(1_440, u3.sampleCount24k());
+        } finally {
+            MatchVoiceRecorder.reset();
+        }
     }
 
     @Test

@@ -24,7 +24,8 @@ public final class EnvironmentController {
     private static final int WEATHER_DURATION = 20 * 60 * 10;
     private static final int CLEAR_DURATION = 20 * 60 * 10;
     private static boolean eventsRegistered = false;
-    private static int tickCounter = 0;
+    private static final java.util.concurrent.ConcurrentMap<net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>, Integer> DIMENSION_TICKS =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * When a post-match win-time rule is active, idle lobby reconcile must not
@@ -40,6 +41,21 @@ public final class EnvironmentController {
         eventsRegistered = true;
         OnGameStarted.EVENT.register(EnvironmentController::onGameStarted);
         OnGameEnd.EVENT.register(EnvironmentController::onGameEnd);
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> resetDimensionTicks());
+    }
+
+    public static void resetDimensionTicks() {
+        DIMENSION_TICKS.clear();
+    }
+
+    static int advanceDimensionTick(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension) {
+        if (dimension == null) return 0;
+        return DIMENSION_TICKS.merge(dimension, 1, Integer::sum);
+    }
+
+    static boolean shouldMaintainDimension(int dimensionTick, boolean running) {
+        if (dimensionTick <= 0) return false;
+        return running ? (dimensionTick % 20 == 0) : (dimensionTick % 100 == 0);
     }
 
     private static EnvironmentSettings settings() {
@@ -138,7 +154,7 @@ public final class EnvironmentController {
      */
     public static void clearRuntimeState() {
         clearPostMatchOverride();
-        tickCounter = 0;
+        resetDimensionTicks();
     }
 
     private static EnvTimeSpec copyTime(EnvTimeSpec src) {
@@ -238,14 +254,14 @@ public final class EnvironmentController {
 
     public static void tick(ServerLevel level) {
         if (level == null) return;
-        tickCounter++;
-        if (tickCounter % 20 != 0) return;
+        int dimTick = advanceDimensionTick(level.dimension());
+        if (dimTick % 20 != 0) return;
         try {
             SREGameWorldComponent game = SREGameWorldComponent.KEY.get(level);
             boolean running = game != null && game.isRunning();
             EnvironmentSettings env = settings();
             if (!running) {
-                if (tickCounter % 100 == 0) {
+                if (shouldMaintainDimension(dimTick, false)) {
                     EnvProfile lobby = env.lobby;
                     if (lobby != null && lobby.enabled) {
                         if (postMatchTimeOverrideActive && postMatchOverrideTime != null) {

@@ -164,6 +164,18 @@ public final class ModeMapVoteSettings {
     }
 
     /**
+     * Synchronize with a discovery result, pruning orphans ONLY when the scan was authoritative.
+     * Failed/partial scans keep all existing persisted maps and mode allowedMaps intact.
+     */
+    public boolean syncAndPruneMaps(Iterable<String> modeIds,
+                                    SREIntegration.MapDiscoveryResult discovery) {
+        if (discovery == null || !discovery.authoritative()) {
+            return ensureMapDefaultsWithInfo(modeIds, discovery == null ? null : discovery.maps());
+        }
+        return syncAndPruneMaps(modeIds, discovery.maps());
+    }
+
+    /**
      * Synchronize with active world maps and prune orphan maps that no longer exist.
      * Also prunes invalid map IDs from each mode's allowedMaps list.
      *

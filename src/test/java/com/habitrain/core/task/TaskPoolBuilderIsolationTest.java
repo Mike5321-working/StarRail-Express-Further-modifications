@@ -117,4 +117,23 @@ class TaskPoolBuilderIsolationTest {
                         com.habitrain.core.game.sre.task.SreTaskMirrors.ids()).isEmpty(),
                 "the legacy fallback list must cover every mirror id");
     }
+
+    @Test
+    void thirdPartyTaskWithCollidingShortIdRemainsPoolEligibleWhileCoreMirrorIsExcluded() {
+        TaskDefinition coreMirror = new TaskDefinition.Builder("habitrain_core", "meditate")
+                .category(TaskCategory.MURDER)
+                .build();
+        TaskDefinition addonTask = new TaskDefinition.Builder("my_addon", "meditate")
+                .category(TaskCategory.MURDER)
+                .build();
+
+        List<TaskDefinition> selected = TaskPoolBuilder.selectCandidates(
+                List.of(coreMirror, addonTask), id -> true, TaskCategory.MURDER,
+                null, Set.of("meditate"));
+
+        assertEquals(List.of(addonTask), selected,
+                "third-party task sharing short ID 'meditate' must stay eligible in dispatch pool");
+        assertTrue(TaskPoolBuilder.isBuiltinSreTask(coreMirror, Set.of("meditate")));
+        assertTrue(!TaskPoolBuilder.isBuiltinSreTask(addonTask, Set.of("meditate")));
+    }
 }

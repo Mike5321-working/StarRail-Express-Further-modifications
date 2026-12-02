@@ -276,4 +276,127 @@ class ReplayVideoAudioMuxTest {
         }
         return Math.sqrt(sum / (e - s));
     }
+
+    @Test
+    void abortOnStalledFfmpegPipeReturnsPromptlyAndCleansUpTempFile(@TempDir Path tempDir) throws Exception {
+        Path tempAudio = Files.createTempFile(tempDir, "stalled-audio-", ".pcm");
+        Files.write(tempAudio, new byte[128]);
+        var enteredBlockingWrite = new java.util.concurrent.CountDownLatch(1);
+        var destroyed = new java.util.concurrent.CountDownLatch(1);
+        var processAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        Process stalledProcess = new Process() {
+            private final java.io.OutputStream blockingStdin = new java.io.OutputStream() {
+                private void blockUntilDestroyed() throws IOException {
+                    enteredBlockingWrite.countDown();
+                    try {
+                        destroyed.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    throw new IOException("Broken pipe after destroyForcibly");
+                }
+                @Override public void write(int b) throws IOException { blockUntilDestroyed(); }
+                @Override public void write(byte[] b, int off, int len) throws IOException { blockUntilDestroyed(); }
+                @Override public void flush() throws IOException { blockUntilDestroyed(); }
+            };
+            private final java.io.InputStream emptyOut = new java.io.ByteArrayInputStream(new byte[0]);
+
+            @Override public java.io.OutputStream getOutputStream() { return blockingStdin; }
+            @Override public java.io.InputStream getInputStream() { return emptyOut; }
+            @Override public java.io.InputStream getErrorStream() { return emptyOut; }
+            @Override public int waitFor() throws InterruptedException {
+                destroyed.await();
+                return 137;
+            }
+            @Override public boolean waitFor(long timeout, java.util.concurrent.TimeUnit unit) throws InterruptedException {
+                return destroyed.await(timeout, unit);
+            }
+            @Override public int exitValue() {
+                if (processAlive.get()) throw new IllegalThreadStateException("still alive");
+                return 137;
+            }
+            @Override public void destroy() { destroyForcibly(); }
+            @Override public Process destroyForcibly() {
+                processAlive.set(false);
+                destroyed.countDown();
+                return this;
+            }
+            @Override public boolean isAlive() { return processAlive.get(); }
+        };
+
+        // 320x240x3 = 230,400 bytes -> two frames fill the 256 KiB BufferedOutputStream and trigger blocking write!
+        byte[] frame = new byte[320 * 240 * 3];
+        var writer = new ReplayMp4Writer(stalledProcess, 320, 240, tempAudio, true, false, 10_000L, 10_000L);
+        var encoderDone = new java.util.concurrent.CountDownLatch(1);
+        var encoderError = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        Thread encoder = Thread.ofPlatform().daemon().start(() -> {
+            try (writer) {
+                writer.add(frame);
+                writer.add(frame);
+            } catch (Throwable t) {
+                encoderError.set(t);
+            } finally {
+                encoderDone.countDown();
+            }
+        });
+
+        assertTrue(enteredBlockingWrite.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                "Encoder thread should reach stalled pipe write");
+
+        // Cancel from UI thread: MUST return promptly without deadlocking on BufferedOutputStream lock/flush!
+        long cancelStartNs = System.nanoTime();
+        writer.abort();
+        long cancelMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNs);
+        assertTrue(cancelMs < 500, "abort() must return promptly without blocking UI thread, took " + cancelMs + "ms");
+        assertFalse(stalledProcess.isAlive(), "abort() must terminate subprocess immediately");
+        assertTrue(encoderDone.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                "Encoder thread must unblock and exit cleanly after abort()");
+        assertNotNull(encoderError.get());
+        assertFalse(Files.exists(tempAudio), "Temp audio PCM must be deleted during teardown");
+        encoder.join(1000);
+    }
+
+    @Test
+    void finishTimeoutCoversStalledFlushAndKillsSubprocess(@TempDir Path tempDir) throws Exception {
+        var destroyed = new java.util.concurrent.CountDownLatch(1);
+        var processAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        Process stalledFlushProcess = new Process() {
+            private final java.io.OutputStream stalledFlush = new java.io.OutputStream() {
+                @Override public void write(int b) throws IOException {
+                    try { destroyed.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    throw new IOException("Broken pipe");
+                }
+                @Override public void write(byte[] b, int off, int len) throws IOException {
+                    try { destroyed.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                    throw new IOException("Broken pipe");
+                }
+            };
+            private final java.io.InputStream emptyOut = new java.io.ByteArrayInputStream(new byte[0]);
+            @Override public java.io.OutputStream getOutputStream() { return stalledFlush; }
+            @Override public java.io.InputStream getInputStream() { return emptyOut; }
+            @Override public java.io.InputStream getErrorStream() { return emptyOut; }
+            @Override public int waitFor() throws InterruptedException { destroyed.await(); return 137; }
+            @Override public boolean waitFor(long timeout, java.util.concurrent.TimeUnit unit) throws InterruptedException { return destroyed.await(timeout, unit); }
+            @Override public int exitValue() {
+                if (processAlive.get()) throw new IllegalThreadStateException("alive");
+                return 137;
+            }
+            @Override public void destroy() { destroyForcibly(); }
+            @Override public Process destroyForcibly() { processAlive.set(false); destroyed.countDown(); return this; }
+            @Override public boolean isAlive() { return processAlive.get(); }
+        };
+
+        // 4x4x3 = 48 bytes fits inside BufferedOutputStream without writing yet; finish() flush triggers stall!
+        byte[] smallFrame = new byte[4 * 4 * 3];
+        try (var writer = new ReplayMp4Writer(stalledFlushProcess, 4, 4, null, false, false, 5_000L, 200L)) {
+            writer.add(smallFrame);
+            long startNs = System.nanoTime();
+            assertThrows(ReplayMp4Writer.FfmpegTimeoutException.class, writer::finish);
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            assertTrue(elapsedMs < 3_000L, "finish() timeout must bound stalled flush, took " + elapsedMs + "ms");
+            assertFalse(stalledFlushProcess.isAlive());
+        }
+    }
 }
