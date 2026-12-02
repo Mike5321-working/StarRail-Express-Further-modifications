@@ -31,12 +31,70 @@ public final class ReplayExportClient {
 
     public static boolean foreground() { return foregroundId != null; }
 
+    public static boolean isForegroundScreen(@Nullable Screen screen) {
+        return screen instanceof PlaybackScreen;
+    }
+
+    public static boolean renderingForeground(Minecraft client) {
+        return foreground() && video != null && client != null && client.level != null
+                && client.player != null && client.getOverlay() == null
+                && client.screen instanceof PlaybackScreen;
+    }
+
     public static void matchNotice(Minecraft client, com.habitrain.core.network.replay.ReplayPackets.ExportMatchS2C packet) {
         if (packet.session().equals(foregroundId)) markMatch(client, packet.active());
     }
 
+    /** Notifies an active foreground export that a match launch transition has begun. */
+    public static void onMatchStarting(Minecraft client) {
+        if (foreground()) markMatch(client, true);
+    }
+
+    /** External CloseUiPayload while PlaybackScreen is active: keep export running, drop stale lobby screen. */
+    public static void onExternalCloseUi() {
+        if (foreground()) previousScreen = null;
+    }
+
+    /**
+     * Guards foreground {@link PlaybackScreen} against automatic external UI interruptions
+     * (SRE {@code CloseUiPayload} {@code setScreen(null)} and upstream {@code MapVoteScreen}).
+     * {@link #leaveForeground} clears {@code foregroundId} before calling {@code setScreen}, so
+     * intentional exits are never blocked.
+     */
+    public static boolean shouldBlockExternalScreen(@Nullable Screen currentScreen, @Nullable Screen nextScreen) {
+        if (!foreground() || !isForegroundScreen(currentScreen)) return false;
+        if (nextScreen == null) {
+            onExternalCloseUi();
+            return true;
+        }
+        return nextScreen instanceof io.wifi.starrailexpress.client.gui.screen.MapVoteScreen;
+    }
+
+    enum ForegroundScreenAction {
+        /** Transient loading/transition screen: keep foreground export paused/alive without overwriting or cancelling. */
+        YIELD,
+        /** Unexpected or death screen: cancel foreground export and hand control to the new screen. */
+        CANCEL_AND_LEAVE,
+        /** Null or replay/previous screen: assert {@link PlaybackScreen}. */
+        REASSERT_PLAYBACK
+    }
+
+    static ForegroundScreenAction classifyForeignScreen(@Nullable Screen screen, @Nullable Screen previous) {
+        if (screen == null || screen == previous || isExportScreen(screen)) {
+            return ForegroundScreenAction.REASSERT_PLAYBACK;
+        }
+        if (screen instanceof net.minecraft.client.gui.screens.ReceivingLevelScreen
+                || screen instanceof net.minecraft.client.gui.screens.ProgressScreen
+                || screen instanceof net.minecraft.client.gui.screens.GenericMessageScreen
+                || screen instanceof com.habitrain.core.client.gui.VoteLaunchTransitionScreen
+                || screen instanceof com.habitrain.core.client.gui.GameEndTransitionScreen) {
+            return ForegroundScreenAction.YIELD;
+        }
+        return ForegroundScreenAction.CANCEL_AND_LEAVE;
+    }
+
     private static void markMatch(Minecraft client, boolean active) {
-        if (active && !liveMatch && client.player != null) {
+        if (active && !liveMatch && client != null && client.player != null) {
             client.player.displayClientMessage(ReplayBoardTexts.tr("export.match_started"), false);
         }
         if (active) previousScreen = null;
@@ -44,28 +102,25 @@ public final class ReplayExportClient {
     }
 
     public static void tickForeground(Minecraft client) {
-        if (!foreground()) return;
+        if (!foreground()) {
+            // Self-heal if an orphaned PlaybackScreen was ever restored after leaving foreground.
+            if (client != null && client.screen instanceof PlaybackScreen) {
+                client.setScreen(null);
+            }
+            return;
+        }
         if (video == null || !video.inForeground()) { leaveForeground(client, true); return; }
-        if (client.level == null || client.player == null || client.getOverlay() != null) return;
+        if (client == null || client.level == null || client.player == null || client.getOverlay() != null) return;
         if (!(client.screen instanceof PlaybackScreen)) {
-            if (client.screen instanceof net.minecraft.client.gui.screens.ReceivingLevelScreen
-                    || client.screen instanceof net.minecraft.client.gui.screens.ProgressScreen
-                    || client.screen instanceof net.minecraft.client.gui.screens.GenericMessageScreen) {
-                return;
+            switch (classifyForeignScreen(client.screen, previousScreen)) {
+                case YIELD -> { return; }
+                case CANCEL_AND_LEAVE -> {
+                    video.cancel();
+                    leaveForeground(client, false);
+                    return;
+                }
+                case REASSERT_PLAYBACK -> client.setScreen(new PlaybackScreen());
             }
-            if (client.screen instanceof net.minecraft.client.gui.screens.DeathScreen) {
-                video.cancel();
-                leaveForeground(client, false);
-                return;
-            }
-            if (client.screen != null && client.screen != previousScreen && !isExportScreen(client.screen)
-                    && !(client.screen instanceof com.habitrain.core.client.gui.VoteLaunchTransitionScreen)
-                    && !(client.screen instanceof com.habitrain.core.client.gui.GameEndTransitionScreen)) {
-                video.cancel();
-                leaveForeground(client, false);
-                return;
-            }
-            client.setScreen(new PlaybackScreen());
         }
     }
 
@@ -73,18 +128,29 @@ public final class ReplayExportClient {
         var id = foregroundId;
         if (id == null) return;
         foregroundId = null;
-        if (client.getConnection() != null && ClientPlayNetworking.canSend(com.habitrain.core.network.replay.ReplayPackets.ExportPresenceC2S.TYPE))
-            ClientPlayNetworking.send(new com.habitrain.core.network.replay.ReplayPackets.ExportPresenceC2S(id, false));
-        if (restore && client.screen instanceof PlaybackScreen && client.level != null && client.player != null)
-            client.setScreen(liveMatch ? null : previousScreen);
+        boolean wasLiveMatch = liveMatch;
+        Screen targetScreen = previousScreen;
         previousScreen = null;
         liveMatch = false;
+        if (client != null && client.getConnection() != null
+                && ClientPlayNetworking.canSend(com.habitrain.core.network.replay.ReplayPackets.ExportPresenceC2S.TYPE))
+            ClientPlayNetworking.send(new com.habitrain.core.network.replay.ReplayPackets.ExportPresenceC2S(id, false));
+        if (restore && client != null && client.screen instanceof PlaybackScreen) {
+            Screen next = (wasLiveMatch || client.level == null || client.player == null || isForegroundScreen(targetScreen))
+                    ? null : targetScreen;
+            client.setScreen(next);
+        }
     }
 
-    private static final class PlaybackScreen extends Screen {
+    static final class PlaybackScreen extends Screen {
         PlaybackScreen() { super(ReplayBoardTexts.tr("export.backend_native")); }
         @Override public boolean isPauseScreen() { return false; }
         @Override public void renderBackground(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {}
+        @Override public void tick() {
+            if (!foreground() && minecraft != null && minecraft.screen == this) {
+                minecraft.setScreen(null);
+            }
+        }
         @Override public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
             var message = ReplayBoardTexts.tr(liveMatch ? "export.match_started" : "export.foreground_hint");
             int top = height / 8;
@@ -97,7 +163,14 @@ public final class ReplayExportClient {
                 top += font.lineHeight;
             }
         }
-        @Override public void onClose() { cancelInBackground(minecraft); }
+        @Override public void onClose() {
+            if (minecraft != null && foreground()) {
+                cancelInBackground(minecraft);
+            }
+            if (minecraft != null && minecraft.screen == this) {
+                minecraft.setScreen(null);
+            }
+        }
     }
 
     private ReplayExportClient() {}
@@ -204,7 +277,7 @@ public final class ReplayExportClient {
         if (video.inForeground()) {
             var client = Minecraft.getInstance();
             foregroundId = java.util.UUID.randomUUID();
-            previousScreen = client.screen;
+            previousScreen = isForegroundScreen(client.screen) ? null : client.screen;
             if (ClientPlayNetworking.canSend(com.habitrain.core.network.replay.ReplayPackets.ExportPresenceC2S.TYPE))
                 ClientPlayNetworking.send(new com.habitrain.core.network.replay.ReplayPackets.ExportPresenceC2S(foregroundId, true));
             tickForeground(client);
@@ -264,23 +337,27 @@ public final class ReplayExportClient {
     }
 
     public static boolean cancelInBackground(Minecraft client) {
-        if (foreground() && client.level != null && client.player != null) {
+        if (foreground()) {
             if (video != null && video.running() && !video.finalizing()) video.cancel();
             leaveForeground(client, true);
+            return true;
+        }
+        if (client != null && client.screen instanceof PlaybackScreen) {
+            client.setScreen(null);
             return true;
         }
         return video != null && video.running() && canCancelWithEscape(client) && video.cancel();
     }
 
     public static void drawWorld(Minecraft client, net.minecraft.client.DeltaTracker clock, java.util.function.Consumer<net.minecraft.client.DeltaTracker> original) {
-        if (foreground() && video != null && client.getOverlay() == null) video.drawWindow(client, original);
+        if (renderingForeground(client)) video.drawWindow(client, original);
         else original.accept(clock);
     }
 
     public static void beforeGui(Minecraft client) {
-        if (foreground() && video != null && client.level != null && client.player != null && client.getOverlay() == null) {
+        if (renderingForeground(client)) {
             advance(client);
-            video.preview(client);
+            if (renderingForeground(client)) video.preview(client);
         }
     }
 

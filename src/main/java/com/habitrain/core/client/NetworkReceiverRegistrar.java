@@ -195,7 +195,8 @@ public class NetworkReceiverRegistrar {
                     if (ctx.client().screen instanceof OptionVoteScreen) {
                         ctx.client().setScreen(null);
                     }
-                } else if (result.shouldAutoOpen()) {
+                } else if (result.shouldAutoOpen()
+                        && !com.habitrain.core.scene.client.replay.ReplayExportClient.foreground()) {
                     Screen parent = OptionVoteScreen.sanitizeReturnScreen(ctx.client().screen);
                     ctx.client().setScreen(new OptionVoteScreen(parent));
                 }
@@ -243,6 +244,10 @@ public class NetworkReceiverRegistrar {
                         return;
                     }
                     VoteLaunchSession.onStartConfirmed(payload.mapId());
+                    if (com.habitrain.core.scene.client.replay.ReplayExportClient.foreground()) {
+                        com.habitrain.core.scene.client.replay.ReplayExportClient.onMatchStarting(ctx.client());
+                        return;
+                    }
                     if (ctx.client().screen instanceof VoteLaunchTransitionScreen transition) {
                         transition.pullFromSession(); // 重复的 A 包
                         return;
@@ -262,6 +267,12 @@ public class NetworkReceiverRegistrar {
                         return; // 维修员不看开局转场
                     }
                     VoteLaunchSession.onLaunchConfirmed(payload.winningMapId());
+                    if (com.habitrain.core.scene.client.replay.ReplayExportClient.foreground()) {
+                        com.habitrain.core.scene.client.replay.ReplayExportClient.onMatchStarting(ctx.client());
+                        // 判定点 B 已到达，前景导出不再打开开局转场；清理加载会话避免 V 键后续被误判为加载中。
+                        VoteLaunchSession.clear();
+                        return;
+                    }
                     if (ctx.client().screen instanceof VoteLaunchTransitionScreen transition) {
                         transition.confirmLaunch(payload.winningMapId());
                         return;
@@ -329,6 +340,9 @@ public class NetworkReceiverRegistrar {
                         executeIfConnected(ctx, () -> {
                             if (RepairModeClientState.isLocalRepairer()) {
                                 return; // 维修员不看对局结束转场
+                            }
+                            if (com.habitrain.core.scene.client.replay.ReplayExportClient.foreground()) {
+                                return; // 前景视频导出期间不自动覆盖画面，避免中断导出
                             }
                             if (ctx.client().screen
                                     instanceof com.habitrain.core.client.gui.GameEndTransitionScreen transition) {

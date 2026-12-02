@@ -40,6 +40,12 @@ public abstract class SlothScreenLockMixin {
             ci.cancel();
             return;
         }
+        // 前景视频导出期间，拦截外部 CloseUiPayload（setScreen(null)）与上游自动弹出的地图投票屏，
+        // 避免开局瞬间短暂关屏或投票弹屏强制中断导出。leaveForeground/onClose 会先清除前景标志再切屏。
+        if (com.habitrain.core.scene.client.replay.ReplayExportClient.shouldBlockExternalScreen(client.screen, screen)) {
+            ci.cancel();
+            return;
+        }
         if (screen == null || client.player == null) return;
         // 结算/开局转场必须能覆盖沉睡中的懒惰玩家；否则动画会被本 Mixin 拦截。
         if (screen instanceof VoteLaunchTransitionScreen || screen instanceof GameEndTransitionScreen) return;

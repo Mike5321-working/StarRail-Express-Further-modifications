@@ -129,6 +129,7 @@ public final class ReplayBoardRenderer {
             ReplayDioramaMesh.tickIdle();
         });
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            ReplayExportClient.shutdown();
             ReplayExportClient.reset();
             reset();
         });

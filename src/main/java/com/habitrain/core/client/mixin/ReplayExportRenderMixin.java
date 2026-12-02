@@ -39,7 +39,7 @@ abstract class ReplayExportRenderMixin implements com.habitrain.core.scene.clien
 
     @com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/Gui;render(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V"))
     private boolean habitrain$liveHud(net.minecraft.client.gui.Gui gui, net.minecraft.client.gui.GuiGraphics graphics, net.minecraft.client.DeltaTracker clock) {
-        return !ReplayExportClient.foreground();
+        return !ReplayExportClient.renderingForeground(Minecraft.getInstance());
     }
     // Draw after the game's GUI buffers are flushed, while its GUI projection is still active.
     @Inject(method = "render", at = @At(value = "INVOKE", target = "Lorg/joml/Matrix4fStack;popMatrix()Lorg/joml/Matrix4fStack;"))

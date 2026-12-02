@@ -125,7 +125,8 @@ public class OptionVoteScreen extends Screen {
         if (next instanceof net.minecraft.client.gui.screens.inventory.AbstractContainerScreen<?>
                 || next instanceof io.wifi.starrailexpress.client.gui.screen.ingame.LimitedHandledScreen<?>
                 || next instanceof VoteLaunchTransitionScreen
-                || next instanceof GameEndTransitionScreen) {
+                || next instanceof GameEndTransitionScreen
+                || com.habitrain.core.scene.client.replay.ReplayExportClient.isForegroundScreen(next)) {
             return null;
         }
         return next;
