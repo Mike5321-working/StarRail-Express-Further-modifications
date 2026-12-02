@@ -462,10 +462,87 @@ public final class CommandRegistrar {
                                     }))
                             )
                     )
+                    // 回放冷数据归档与外传管理（OP4 + MenuGate 或服务器后台控制台）
+                    .then(Commands.literal("replay_cold")
+                            .requires(CommandRegistrar::canWriteRoleApiConfig)
+                            .then(Commands.literal("status").executes(ctx -> {
+                                String report = com.habitrain.core.game.sre.replay.ReplayArchiveService
+                                        .describeColdStatusForCommand(ctx.getSource().getServer());
+                                ctx.getSource().sendSuccess(() -> Component.literal(report), false);
+                                return 1;
+                            }))
+                            .then(Commands.literal("enable").executes(ctx -> {
+                                var src = ctx.getSource();
+                                com.habitrain.core.game.sre.replay.ReplayArchiveService
+                                        .setColdTransferEnabledFromCommand(src.getServer(), true)
+                                        .whenComplete((ok, err) -> src.getServer().execute(() -> {
+                                            if (Boolean.TRUE.equals(ok)) {
+                                                src.sendSuccess(() -> Component.literal("§a已启用冷数据远端归档外传"), true);
+                                            } else {
+                                                src.sendFailure(Component.literal("§c启用失败：回放归档服务尚未就绪"));
+                                            }
+                                        }));
+                                return 1;
+                            }))
+                            .then(Commands.literal("disable").executes(ctx -> {
+                                var src = ctx.getSource();
+                                com.habitrain.core.game.sre.replay.ReplayArchiveService
+                                        .setColdTransferEnabledFromCommand(src.getServer(), false)
+                                        .whenComplete((ok, err) -> src.getServer().execute(() -> {
+                                            if (Boolean.TRUE.equals(ok)) {
+                                                src.sendSuccess(() -> Component.literal("§e已关闭冷数据远端归档外传"), true);
+                                            } else {
+                                                src.sendFailure(Component.literal("§c关闭失败：回放归档服务尚未就绪"));
+                                            }
+                                        }));
+                                return 1;
+                            }))
+                            .then(Commands.literal("set_password")
+                                    .then(Commands.argument("password", StringArgumentType.string())
+                                            .executes(ctx -> {
+                                                var src = ctx.getSource();
+                                                String pwd = StringArgumentType.getString(ctx, "password");
+                                                if (pwd.isEmpty() || pwd.length() > com.habitrain.core.game.sre.replay.ReplayColdPolicy.MAX_PASSWORD_LENGTH) {
+                                                    src.sendFailure(Component.literal("§c密码长度需在 1~" + com.habitrain.core.game.sre.replay.ReplayColdPolicy.MAX_PASSWORD_LENGTH + " 字符之间"));
+                                                    return 0;
+                                                }
+                                                com.habitrain.core.game.sre.replay.ReplayArchiveService
+                                                        .setColdPasswordFromCommand(src.getServer(), pwd)
+                                                        .whenComplete((ok, err) -> src.getServer().execute(() -> {
+                                                            if (Boolean.TRUE.equals(ok)) {
+                                                                src.sendSuccess(() -> Component.literal("§a冷数据外传密码已更新（以加盐 SCRAM-SHA-256 验证器保存）"), true);
+                                                            } else {
+                                                                src.sendFailure(Component.literal("§c设置密码失败：回放归档服务尚未就绪"));
+                                                            }
+                                                        }));
+                                                return 1;
+                                            })))
+                            .then(Commands.literal("allow_once").executes(ctx -> {
+                                boolean ok = com.habitrain.core.game.sre.replay.ReplayArchiveService
+                                        .setColdManualPassFromCommand(ctx.getSource().getServer(), true);
+                                if (ok) {
+                                    ctx.getSource().sendSuccess(() -> Component.literal(
+                                            "§a已开启 10 分钟临时传输放行（将跳过定时窗口，仍校验密码与在线人数）"), true);
+                                    return 1;
+                                }
+                                ctx.getSource().sendFailure(Component.literal("§c回放归档服务尚未初始化"));
+                                return 0;
+                            }))
+                            .then(Commands.literal("revoke_once").executes(ctx -> {
+                                boolean ok = com.habitrain.core.game.sre.replay.ReplayArchiveService
+                                        .setColdManualPassFromCommand(ctx.getSource().getServer(), false);
+                                if (ok) {
+                                    ctx.getSource().sendSuccess(() -> Component.literal("§e已取消临时传输放行"), true);
+                                    return 1;
+                                }
+                                ctx.getSource().sendFailure(Component.literal("§c回放归档服务尚未初始化"));
+                                return 0;
+                            }))
+                    )
               );
             dispatcher.register(roleApiRootCommand());
           });
-        LOGGER.info("命令已注册: /habi_group, /habi_api list|vote|mappool|repair|menugate, /habitrain roleapi");
+        LOGGER.info("命令已注册: /habi_group, /habi_api list|vote|mappool|repair|menugate|scene|replay_cold, /habitrain roleapi");
     }
 
     /** 独立顶层临时语音组命令，避免与 enhancedgroups 的 /instantgroup 参数类型冲突。 */

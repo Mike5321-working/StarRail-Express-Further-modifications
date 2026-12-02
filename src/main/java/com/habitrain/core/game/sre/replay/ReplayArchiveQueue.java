@@ -34,6 +34,23 @@ final class ReplayArchiveQueue extends ThreadPoolExecutor {
         submitReserved(task, reads::release);
     }
 
+    <T> CompletableFuture<T> submitMaintenance(Callable<T> task) {
+        var result = new CompletableFuture<T>();
+        try {
+            execute(() -> {
+                try { result.complete(task.call()); }
+                catch (Exception failure) { result.completeExceptionally(failure); }
+                catch (Error failure) {
+                    result.completeExceptionally(failure);
+                    throw failure;
+                }
+            });
+        } catch (RejectedExecutionException stopped) {
+            result.completeExceptionally(stopped);
+        }
+        return result;
+    }
+
     CompletableFuture<Void> submitSettlement(long bytes, Callable<Void> task) {
         if (bytes < 0 || !writes.tryAcquire()) {
             return CompletableFuture.failedFuture(new RejectedExecutionException("Replay archive write queue full"));

@@ -9,22 +9,35 @@ import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.nio.file.*;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.stream.Stream;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
 /**
  * Per-world 3D archive stored under {@code <world>/habitrain/replay-archive/}.
  * Accessed exclusively on the archive I/O thread.
  *
- * <p>Corrupted {@code .round} files (and their paired {@code .voice} files) are quarantined into
+ * <p>Uses a two-tier hot/cold storage layout:
+ * <ul>
+ *   <li><b>Hot tier</b> ({@code rounds/}, {@code maps/}, {@code voice/}, default 5 GiB): serves all
+ *       in-game replay lookups, board hydration, voice, and visual streams.</li>
+ *   <li><b>Cold tier</b> ({@code cold/{rounds,maps,voice,staging}/}, default 30 GiB): receives rounds
+ *       demoted from the hot tier when hot quota is exceeded and buffers them for scheduled,
+ *       password-authenticated remote export.</li>
+ * </ul>
+ * Corrupted {@code .round} files (and their paired {@code .voice} files) are quarantined into
  * {@code quarantine/} rather than permanently locking orphan {@code .map} cleanup or LRU eviction
  * (Defect #13 fix).</p>
  */
 final class ReplayArchive {
     static final long GIB = 1L << 30, DEFAULT_LIMIT = 5 * GIB, MAX_LIMIT = 1024 * GIB;
+    static final long DEFAULT_COLD_LIMIT = ReplayColdPolicy.DEFAULT_COLD_LIMIT;
     private static final int MAGIC = 0x48525031;
     private static final int VISUAL_MAGIC = 0x48525032;
     private final Map<UUID, Integer> visualSummaries = new HashMap<>();
@@ -35,15 +48,25 @@ final class ReplayArchive {
     private static final int HEADER_BYTES = Integer.BYTES + Long.BYTES + Short.BYTES + 64;
 
     private final Path root, rounds, maps, voice, quarantine, config, voiceConfig;
+    private final Path coldRoot, coldRounds, coldMaps, coldVoice, coldStaging;
     private final Map<UUID, Entry> entries = new HashMap<>();
     private final Map<String, Long> mapSizes = new HashMap<>();
+    private final Map<UUID, Entry> coldEntries = new HashMap<>();
+    private final Map<String, Long> coldMapSizes = new HashMap<>();
+    private final Set<UUID> pinnedColdRounds = new HashSet<>();
     private final Set<UUID> quarantined = new HashSet<>();
+    private ReplayColdPolicy coldPolicy = ReplayColdPolicy.defaults();
     private long limit = DEFAULT_LIMIT, bytes, quarantinedBytes;
+    private long coldLimit = DEFAULT_COLD_LIMIT, coldBytes;
     private boolean recordVoice = true;
 
     private record Entry(UUID id, Path file, long when, String map, long bytes, long voiceBytes) {}
     record BoardSummary(ReplayPackets.LastMatchSummaryS2C packet, String digest) {}
     record LatestEntry(UUID id, ReplayPackets.LastMatchSummaryS2C packet, ReplayMapCapture.Result map, byte[] voice) {}
+    record ColdRoundFile(UUID id, long when, String mapHash, Path roundFile, Path voiceFile,
+                         long roundBytes, long voiceBytes) {}
+    record ColdBatchSelection(LocalDate batchDate, List<ColdRoundFile> rounds,
+                              Map<String, Path> mapFiles, long rawBytes) {}
     private Entry cachedEntry;
     private BoardSummary cachedSummary;
 
@@ -55,7 +78,13 @@ final class ReplayArchive {
         quarantine = this.root.resolve("quarantine");
         config = this.root.resolve("limit-bytes.txt");
         voiceConfig = this.root.resolve("record-voice.txt");
-        for (Path directory : List.of(this.root, rounds, maps, voice, quarantine)) {
+        coldRoot = this.root.resolve("cold");
+        coldRounds = coldRoot.resolve("rounds");
+        coldMaps = coldRoot.resolve("maps");
+        coldVoice = coldRoot.resolve("voice");
+        coldStaging = coldRoot.resolve("staging");
+        for (Path directory : List.of(this.root, rounds, maps, voice, quarantine,
+                coldRoot, coldRounds, coldMaps, coldVoice, coldStaging)) {
             Files.createDirectories(directory);
             if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) throw new IOException("Invalid replay directory");
         }
@@ -68,6 +97,8 @@ final class ReplayArchive {
         if (Files.isRegularFile(voiceConfig, NOFOLLOW_LINKS) && Files.size(voiceConfig) <= 32) {
             recordVoice = !Files.readString(voiceConfig).strip().equalsIgnoreCase("false");
         }
+        coldPolicy = ReplayColdPolicy.load(this.root);
+        coldLimit = coldPolicy.coldLimitBytes();
         try (Stream<Path> list = Files.list(quarantine)) {
             for (Path p : list.toList()) {
                 if (!Files.isRegularFile(p, NOFOLLOW_LINKS)) continue;
@@ -79,6 +110,7 @@ final class ReplayArchive {
                 }
             }
         }
+        scanColdTier();
         try (Stream<Path> list = Files.list(maps)) {
             for (Path p : list.toList()) {
                 String name = p.getFileName().toString();
@@ -186,13 +218,21 @@ final class ReplayArchive {
 
     Path root() { return root; }
     Path quarantineDir() { return quarantine; }
+    Path coldRoot() { return coldRoot; }
+    Path coldStagingDir() { return coldStaging; }
     long used() { return bytes; }
     long limit() { return limit; }
+    long coldUsed() { return coldBytes; }
+    long coldLimit() { return coldLimit; }
+    int coldRoundCount() { return coldEntries.size(); }
+    ReplayColdPolicy coldPolicy() { return coldPolicy; }
+    boolean hasColdRound(UUID id) { return coldEntries.containsKey(id); }
     boolean recordVoice() { return recordVoice; }
     int roundCount() { return entries.size(); }
     int quarantinedCount() { return quarantined.size(); }
     long quarantinedBytes() { return quarantinedBytes; }
     static boolean validLimit(long value) { return value >= (1L << 20) && value <= MAX_LIMIT; }
+    static boolean validColdLimit(long value) { return ReplayColdPolicy.validColdLimit(value); }
 
     void setLimit(long value) throws IOException {
         if (!validLimit(value)) throw new IllegalArgumentException("Invalid replay limit");
@@ -201,9 +241,102 @@ final class ReplayArchive {
         maintainQuota(true);
     }
 
+    void setColdLimit(long value) throws IOException {
+        if (!validColdLimit(value)) throw new IllegalArgumentException("Invalid cold replay limit");
+        setColdPolicy(coldPolicy.withColdLimit(value));
+    }
+
+    void setColdPolicy(ReplayColdPolicy policy) throws IOException {
+        ReplayColdPolicy clean = policy.sanitized();
+        ReplayColdPolicy.save(root, clean);
+        coldPolicy = clean;
+        coldLimit = clean.coldLimitBytes();
+        maintainColdQuota(true);
+    }
+
     void setRecordVoice(boolean enabled) throws IOException {
         atomicWrite(voiceConfig, out -> out.writeBytes(Boolean.toString(enabled)));
         recordVoice = enabled;
+    }
+
+    private void scanColdTier() throws IOException {
+        try (Stream<Path> list = Files.list(coldStaging)) {
+            for (Path p : list.toList()) {
+                if (Files.isRegularFile(p, NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+        try (Stream<Path> list = Files.list(coldMaps)) {
+            for (Path p : list.toList()) {
+                String name = p.getFileName().toString();
+                if (name.endsWith(".part") && Files.isRegularFile(p, NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(p);
+                    continue;
+                }
+                if (name.matches("[0-9a-f]{64}\\.map") && Files.isRegularFile(p, NOFOLLOW_LINKS)) {
+                    long n = Files.size(p);
+                    coldMapSizes.put(name.substring(0, 64), n);
+                    coldBytes += n;
+                }
+            }
+        }
+        try (Stream<Path> list = Files.list(coldVoice)) {
+            for (Path p : list.toList()) {
+                String name = p.getFileName().toString();
+                if (name.endsWith(".part") && Files.isRegularFile(p, NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+        try (Stream<Path> list = Files.list(coldRounds)) {
+            for (Path p : list.toList()) {
+                String name = p.getFileName().toString();
+                if (name.endsWith(".part") && Files.isRegularFile(p, NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(p);
+                    continue;
+                }
+                if (!name.endsWith(".round") || !Files.isRegularFile(p, NOFOLLOW_LINKS)) continue;
+                UUID id;
+                try { id = UUID.fromString(name.substring(0, name.length() - 6)); }
+                catch (IllegalArgumentException ignored) { continue; }
+                if (!p.equals(coldRoundPath(id))) continue;
+                long n = Files.size(p);
+                String map = null;
+                long time = 0;
+                boolean hasVisual = false;
+                try (var in = new DataInputStream(Files.newInputStream(p, NOFOLLOW_LINKS))) {
+                    int magic = in.readInt();
+                    if (magic == MAGIC || magic == VISUAL_MAGIC) {
+                        time = in.readLong();
+                        map = in.readUTF();
+                        if (magic == VISUAL_MAGIC) {
+                            int length = in.readInt();
+                            if (length < 1 || length > MAX_SUMMARY || n < HEADER_BYTES + 8L + length) map = null;
+                            else hasVisual = true;
+                        }
+                    }
+                } catch (EOFException | UTFDataFormatException ignored) {}
+                Path vp = coldVoicePath(id);
+                if (map == null || !coldMapSizes.containsKey(map) || n <= HEADER_BYTES
+                        || n > MAX_SUMMARY + (long) HEADER_BYTES + (hasVisual ? com.habitrain.core.network.replay.VisualTape.MAX_ROUND + (2L << 20) : 0L)) {
+                    quarantineCorrupted(id, p, vp);
+                    continue;
+                }
+                long voiceSize = 0;
+                if (Files.isRegularFile(vp, NOFOLLOW_LINKS)) {
+                    long vs = Files.size(vp);
+                    if (vs > 0 && vs <= ReplayVoiceData.MAX_VOICE_BYTES) {
+                        voiceSize = vs;
+                    } else {
+                        Files.deleteIfExists(vp);
+                    }
+                }
+                coldEntries.put(id, new Entry(id, p, time, map, n, voiceSize));
+                coldBytes += n + voiceSize;
+            }
+        }
+        maintainColdQuota(true);
     }
 
     void save(UUID id, long when, String map, byte[] summary, List<byte[]> patches) throws IOException {
@@ -312,34 +445,71 @@ final class ReplayArchive {
         return cachedSummary;
     }
 
-    /** Loads the most recently recorded complete round (summary, all map patches, and voice) for startup hydration. */
+    /**
+     * Loads the most recently recorded complete round (summary, all map patches, and voice) for startup hydration.
+     * Iterates archived rounds from newest to oldest, logging and skipping any corrupted round so an older
+     * valid replay still hydrates the board.
+     */
     LatestEntry loadLatest() throws IOException {
-        Entry newest = entries.values().stream()
-                .max(Comparator.comparingLong(Entry::when).thenComparing(Entry::id))
-                .orElse(null);
-        if (newest == null) return null;
-        BoardSummary summary = boardSummary(newest.id);
-        if (summary == null || summary.packet() == null || summary.packet().replay().manifest() == null) return null;
-        ReplayMapManifest manifest = summary.packet().replay().manifest();
-        int sectionCount = manifest.sections().size();
-        BitSet all = new BitSet(sectionCount);
-        all.set(0, sectionCount);
-        Map<Integer, byte[]> sectionMap = sections(newest.id, all);
-        if (sectionMap == null || sectionMap.size() != sectionCount) return null;
-        List<byte[]> patches = new ArrayList<>(sectionCount);
-        long totalBytes = 0L;
-        for (int i = 0; i < sectionCount; i++) {
-            byte[] patch = sectionMap.get(i);
-            if (patch == null || patch.length == 0) return null;
-            patches.add(patch);
-            totalBytes += patch.length;
+        if (entries.isEmpty()) return null;
+        List<Entry> ordered = entries.values().stream()
+                .sorted(Comparator.comparingLong(Entry::when).thenComparing(Entry::id).reversed())
+                .toList();
+        for (Entry candidate : ordered) {
+            try {
+                BoardSummary summary = boardSummary(candidate.id);
+                if (summary == null || summary.packet() == null || summary.packet().replay().manifest() == null) {
+                    LoggerFactory.getLogger(ReplayArchive.class)
+                            .warn("Skipping replay {} during startup recovery: missing summary or map manifest", candidate.id);
+                    continue;
+                }
+                ReplayMapManifest manifest = summary.packet().replay().manifest();
+                int sectionCount = manifest.sections().size();
+                BitSet all = new BitSet(sectionCount);
+                all.set(0, sectionCount);
+                Map<Integer, byte[]> sectionMap = sections(candidate.id, all);
+                if (sectionMap == null || sectionMap.size() != sectionCount) {
+                    LoggerFactory.getLogger(ReplayArchive.class)
+                            .warn("Skipping replay {} during startup recovery: incomplete map sections", candidate.id);
+                    continue;
+                }
+                List<byte[]> patches = new ArrayList<>(sectionCount);
+                long totalBytes = 0L;
+                boolean complete = true;
+                for (int i = 0; i < sectionCount; i++) {
+                    byte[] patch = sectionMap.get(i);
+                    if (patch == null || patch.length == 0) {
+                        complete = false;
+                        break;
+                    }
+                    patches.add(patch);
+                    totalBytes += patch.length;
+                }
+                if (!complete) {
+                    LoggerFactory.getLogger(ReplayArchive.class)
+                            .warn("Skipping replay {} during startup recovery: empty map patch", candidate.id);
+                    continue;
+                }
+                byte[] voiceBytes;
+                try {
+                    voiceBytes = voice(candidate.id);
+                } catch (IOException | RuntimeException voiceError) {
+                    LoggerFactory.getLogger(ReplayArchive.class)
+                            .warn("Voice track unreadable for replay {}; recovering 3D replay without voice",
+                                    candidate.id, voiceError);
+                    voiceBytes = new byte[0];
+                }
+                return new LatestEntry(
+                        candidate.id,
+                        summary.packet(),
+                        new ReplayMapCapture.Result(manifest, List.copyOf(patches), totalBytes),
+                        voiceBytes == null ? new byte[0] : voiceBytes);
+            } catch (IOException | RuntimeException failure) {
+                LoggerFactory.getLogger(ReplayArchive.class)
+                        .warn("Skipping corrupted archived replay {} during startup recovery", candidate.id, failure);
+            }
         }
-        byte[] voiceBytes = voice(newest.id);
-        return new LatestEntry(
-                newest.id,
-                summary.packet(),
-                new ReplayMapCapture.Result(manifest, List.copyOf(patches), totalBytes),
-                voiceBytes == null ? new byte[0] : voiceBytes);
+        return null;
     }
 
     com.habitrain.core.network.replay.VisualPackets.Page visualPage(com.habitrain.core.network.replay.VisualPackets.Request request) throws IOException {
@@ -419,32 +589,197 @@ final class ReplayArchive {
         }
     }
 
+    private void maintainColdQuota(boolean cleanOrphans) {
+        try {
+            if (cleanOrphans) dropColdOrphans();
+            pruneCold();
+        } catch (IOException failure) {
+            LoggerFactory.getLogger(ReplayArchive.class).warn("Could not clean cold replay archive {}", coldRoot, failure);
+        }
+    }
+
     private void prune() throws IOException {
         if (bytes <= limit) return;
         var oldest = entries.values().stream().sorted(Comparator.comparingLong(Entry::when).thenComparing(Entry::id)).toList();
         var references = references();
         for (Entry entry : oldest) {
             if (bytes <= limit) break;
-            Files.deleteIfExists(voicePath(entry.id));
-            if (entry.voiceBytes != 0) {
-                bytes -= entry.voiceBytes;
-                entries.put(entry.id, new Entry(entry.id, entry.file, entry.when, entry.map, entry.bytes, 0));
+            boolean demoted = false;
+            if (coldLimit > 0 && !coldEntries.containsKey(entry.id)) {
+                long coldMapDelta = coldMapSizes.containsKey(entry.map) ? 0L : mapSizes.getOrDefault(entry.map, 0L);
+                long neededCold = entry.bytes + entry.voiceBytes + coldMapDelta;
+                if (neededCold <= coldLimit) {
+                    if (entry.voiceBytes == 0) {
+                        // Preserve blocker semantics if voicePath is unexpectedly occupied
+                        Files.deleteIfExists(voicePath(entry.id));
+                    }
+                    demoteToCold(entry);
+                    demoted = true;
+                }
             }
-            Files.deleteIfExists(entry.file);
+            if (!demoted) {
+                Files.deleteIfExists(voicePath(entry.id));
+                if (entry.voiceBytes != 0) {
+                    bytes -= entry.voiceBytes;
+                    entries.put(entry.id, new Entry(entry.id, entry.file, entry.when, entry.map, entry.bytes, 0));
+                }
+                Files.deleteIfExists(entry.file);
+            }
             entries.remove(entry.id);
             if (cachedEntry != null && entry.id.equals(cachedEntry.id)) {
                 cachedEntry = null;
                 cachedSummary = null;
             }
             visualSummaries.remove(entry.id); visualIndex.remove(entry.id);
-            bytes -= entry.bytes;
+            bytes -= entry.bytes + (demoted ? entry.voiceBytes : 0L);
             if (references.merge(entry.map, -1, Integer::sum) == 0) dropMap(entry.map);
         }
+        pruneCold();
+    }
+
+    private void demoteToCold(Entry entry) throws IOException {
+        boolean copiedMap = false;
+        long mapSize = 0L;
+        if (!coldMapSizes.containsKey(entry.map)) {
+            Path srcMap = mapPath(entry.map);
+            Path dstMap = coldMapPath(entry.map);
+            copyAtomic(srcMap, dstMap);
+            mapSize = mapSizes.getOrDefault(entry.map, Files.size(dstMap));
+            coldMapSizes.put(entry.map, mapSize);
+            coldBytes += mapSize;
+            copiedMap = true;
+        }
+        Path srcVoice = voicePath(entry.id);
+        Path dstVoice = coldVoicePath(entry.id);
+        boolean movedVoice = false;
+        try {
+            if (entry.voiceBytes > 0 && Files.isRegularFile(srcVoice, NOFOLLOW_LINKS)) {
+                moveAtomic(srcVoice, dstVoice);
+                movedVoice = true;
+            }
+            Path dstRound = coldRoundPath(entry.id);
+            moveAtomic(entry.file, dstRound);
+            coldEntries.put(entry.id, new Entry(entry.id, dstRound, entry.when, entry.map, entry.bytes, entry.voiceBytes));
+            coldBytes += entry.bytes + entry.voiceBytes;
+        } catch (IOException failure) {
+            if (movedVoice) {
+                try { moveAtomic(dstVoice, srcVoice); }
+                catch (IOException rollbackErr) { failure.addSuppressed(rollbackErr); }
+            }
+            if (copiedMap) {
+                try {
+                    Files.deleteIfExists(coldMapPath(entry.map));
+                    coldMapSizes.remove(entry.map);
+                    coldBytes -= mapSize;
+                } catch (IOException rollbackErr) { failure.addSuppressed(rollbackErr); }
+            }
+            throw failure;
+        }
+    }
+
+    private void pruneCold() throws IOException {
+        if (coldBytes <= coldLimit) return;
+        var oldest = coldEntries.values().stream()
+                .sorted(Comparator.comparingLong(Entry::when).thenComparing(Entry::id)).toList();
+        var references = coldReferences();
+        for (Entry entry : oldest) {
+            if (coldBytes <= coldLimit) break;
+            if (pinnedColdRounds.contains(entry.id)) continue;
+            Files.deleteIfExists(coldVoicePath(entry.id));
+            if (entry.voiceBytes != 0) {
+                coldBytes -= entry.voiceBytes;
+                coldEntries.put(entry.id, new Entry(entry.id, entry.file, entry.when, entry.map, entry.bytes, 0));
+            }
+            Files.deleteIfExists(entry.file);
+            coldEntries.remove(entry.id);
+            coldBytes -= entry.bytes;
+            if (references.merge(entry.map, -1, Integer::sum) == 0) dropColdMap(entry.map);
+        }
+    }
+
+    ColdBatchSelection selectColdBatch(long maxBatchBytes, ZoneId zone) {
+        if (coldEntries.isEmpty()) return null;
+        long cap = Math.max(1L, maxBatchBytes);
+        List<Entry> ordered = coldEntries.values().stream()
+                .filter(e -> !pinnedColdRounds.contains(e.id))
+                .sorted(Comparator.comparingLong(Entry::when).thenComparing(Entry::id))
+                .toList();
+        if (ordered.isEmpty()) return null;
+
+        LocalDate targetDate = null;
+        List<ColdRoundFile> selected = new ArrayList<>();
+        Map<String, Path> selectedMaps = new LinkedHashMap<>();
+        long runningBytes = 0L;
+
+        for (Entry e : ordered) {
+            Path mapFile = coldMapPath(e.map);
+            if (!Files.isRegularFile(e.file, NOFOLLOW_LINKS) || !Files.isRegularFile(mapFile, NOFOLLOW_LINKS)) {
+                continue;
+            }
+            LocalDate date = Instant.ofEpochMilli(Math.max(0L, e.when)).atZone(zone).toLocalDate();
+            if (targetDate == null) {
+                targetDate = date;
+            } else if (!date.equals(targetDate)) {
+                break;
+            }
+            long mapAdd = selectedMaps.containsKey(e.map) ? 0L : coldMapSizes.getOrDefault(e.map, 0L);
+            long add = e.bytes + e.voiceBytes + mapAdd;
+            if (!selected.isEmpty() && runningBytes + add > cap) {
+                break;
+            }
+            Path voiceFile = (e.voiceBytes > 0 && Files.isRegularFile(coldVoicePath(e.id), NOFOLLOW_LINKS))
+                    ? coldVoicePath(e.id) : null;
+            selectedMaps.putIfAbsent(e.map, mapFile);
+            selected.add(new ColdRoundFile(e.id, e.when, e.map, e.file, voiceFile, e.bytes, voiceFile != null ? e.voiceBytes : 0L));
+            runningBytes += add;
+        }
+        if (selected.isEmpty() || targetDate == null) return null;
+        for (ColdRoundFile round : selected) {
+            pinnedColdRounds.add(round.id());
+        }
+        return new ColdBatchSelection(targetDate, List.copyOf(selected), Map.copyOf(selectedMaps), runningBytes);
+    }
+
+    void unpinColdRounds(Collection<UUID> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        pinnedColdRounds.removeAll(ids);
+        maintainColdQuota(false);
+    }
+
+    int deleteColdRounds(Collection<UUID> ids) throws IOException {
+        if (ids == null || ids.isEmpty()) return 0;
+        int deleted = 0;
+        var references = coldReferences();
+        for (UUID id : ids) {
+            pinnedColdRounds.remove(id);
+            Entry entry = coldEntries.get(id);
+            if (entry == null) continue;
+            Files.deleteIfExists(coldVoicePath(id));
+            if (entry.voiceBytes != 0) {
+                coldBytes -= entry.voiceBytes;
+                coldEntries.put(id, new Entry(entry.id, entry.file, entry.when, entry.map, entry.bytes, 0));
+            }
+            Files.deleteIfExists(entry.file);
+            coldEntries.remove(id);
+            coldBytes -= entry.bytes;
+            deleted++;
+            if (references.merge(entry.map, -1, Integer::sum) == 0) {
+                dropColdMap(entry.map);
+            }
+        }
+        maintainColdQuota(false);
+        return deleted;
     }
 
     private Map<String, Integer> references() {
         Map<String, Integer> count = new HashMap<>();
         for (Entry entry : entries.values()) count.merge(entry.map, 1, Integer::sum);
+        return count;
+    }
+
+    private Map<String, Integer> coldReferences() {
+        Map<String, Integer> count = new HashMap<>();
+        for (Entry entry : coldEntries.values()) count.merge(entry.map, 1, Integer::sum);
         return count;
     }
 
@@ -467,15 +802,62 @@ final class ReplayArchive {
         }
     }
 
+    private void dropColdOrphans() throws IOException {
+        var referenced = coldReferences();
+        for (String map : List.copyOf(coldMapSizes.keySet())) {
+            if (!referenced.containsKey(map)) dropColdMap(map);
+        }
+        try (Stream<Path> list = Files.list(coldVoice)) {
+            for (Path p : list.toList()) {
+                String name = p.getFileName().toString();
+                if (!name.endsWith(".voice") || !Files.isRegularFile(p, NOFOLLOW_LINKS)) continue;
+                try {
+                    UUID id = UUID.fromString(name.substring(0, name.length() - 6));
+                    if (!coldEntries.containsKey(id)) Files.deleteIfExists(p);
+                } catch (IllegalArgumentException ignored) {
+                    Files.deleteIfExists(p);
+                }
+            }
+        }
+    }
+
     private void dropMap(String hash) throws IOException {
         Files.deleteIfExists(mapPath(hash));
         Long removed = mapSizes.remove(hash);
         if (removed != null) bytes -= removed;
     }
 
+    private void dropColdMap(String hash) throws IOException {
+        Files.deleteIfExists(coldMapPath(hash));
+        Long removed = coldMapSizes.remove(hash);
+        if (removed != null) coldBytes -= removed;
+    }
+
     private Path mapPath(String hash) { return maps.resolve(hash + ".map"); }
     private Path roundPath(UUID id) { return rounds.resolve(id + ".round"); }
     private Path voicePath(UUID id) { return voice.resolve(id + ".voice"); }
+    private Path coldMapPath(String hash) { return coldMaps.resolve(hash + ".map"); }
+    private Path coldRoundPath(UUID id) { return coldRounds.resolve(id + ".round"); }
+    private Path coldVoicePath(UUID id) { return coldVoice.resolve(id + ".voice"); }
+
+    private static void moveAtomic(Path src, Path dst) throws IOException {
+        try {
+            Files.move(src, dst, ATOMIC_MOVE, REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException fallback) {
+            Files.move(src, dst, REPLACE_EXISTING);
+        }
+    }
+
+    private static void copyAtomic(Path src, Path dst) throws IOException {
+        Path tmp = dst.resolveSibling(dst.getFileName() + ".part");
+        Files.deleteIfExists(tmp);
+        try {
+            Files.copy(src, tmp, REPLACE_EXISTING);
+            moveAtomic(tmp, dst);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
 
     @FunctionalInterface private interface Output { void write(DataOutputStream stream) throws IOException; }
 
@@ -486,8 +868,8 @@ final class ReplayArchive {
             try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp, StandardOpenOption.CREATE_NEW)))) {
                 output.write(out);
             }
-            try { Files.move(tmp, name, ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
-            catch (AtomicMoveNotSupportedException fallback) { Files.move(tmp, name, StandardCopyOption.REPLACE_EXISTING); }
+            try { Files.move(tmp, name, ATOMIC_MOVE, REPLACE_EXISTING); }
+            catch (AtomicMoveNotSupportedException fallback) { Files.move(tmp, name, REPLACE_EXISTING); }
         } finally {
             Files.deleteIfExists(tmp);
         }

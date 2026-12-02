@@ -33,13 +33,14 @@ public final class ReplayHistoryClient {
     private static final Set<UUID> forceFullRounds = new HashSet<>();
     private static Settings settings;
     private static VoiceRecordingSettings voiceSettings;
+    private static ColdArchiveStatusS2C coldSettings;
     private static UUID sharing;
     private static int shareResult;
     private static long shareDeadline, nextSend;
     private static final Map<PreparingBoard, Long> lastReady = new HashMap<>();
     private static Set<UUID> boardPins = Set.of();
     private static final Map<UUID, Integer> pinCounts = new HashMap<>();
-    private static long nextStats, nextLimit, nextRecording;
+    private static long nextStats, nextLimit, nextRecording, nextColdControl;
     private static final java.util.concurrent.ThreadPoolExecutor CACHE_IO = createCacheIoExecutor();
 
     private static java.util.concurrent.ThreadPoolExecutor createCacheIoExecutor() {
@@ -146,6 +147,7 @@ public final class ReplayHistoryClient {
         ClientPlayNetworking.registerGlobalReceiver(Voice.TYPE, (r, ctx) -> ClientConnectionSession.executeIfConnected(ctx, () -> onVoice(r.data())));
         ClientPlayNetworking.registerGlobalReceiver(Settings.TYPE, (r, ctx) -> ClientConnectionSession.executeIfConnected(ctx, () -> settings = r));
         ClientPlayNetworking.registerGlobalReceiver(VoiceRecordingSettings.TYPE, (r, ctx) -> ClientConnectionSession.executeIfConnected(ctx, () -> voiceSettings = r));
+        ClientPlayNetworking.registerGlobalReceiver(ColdArchiveStatusS2C.TYPE, (r, ctx) -> ClientConnectionSession.executeIfConnected(ctx, () -> coldSettings = r));
         ClientTickEvents.END_CLIENT_TICK.register(ReplayHistoryClient::tick);
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(() -> {
             rounds.clear();
@@ -155,15 +157,31 @@ public final class ReplayHistoryClient {
             pinCounts.clear();
             settings = null;
             voiceSettings = null;
+            coldSettings = null;
             sharing = null;
             nextSend = 0;
-            nextStats = nextLimit = nextRecording = 0;
+            nextStats = nextLimit = nextRecording = nextColdControl = 0;
         }));
     }
 
     public static boolean supported() { return ClientPlayNetworking.canSend(Request.TYPE); }
     public static Settings settings() { return settings; }
     public static VoiceRecordingSettings voiceSettings() { return voiceSettings; }
+    public static ColdArchiveStatusS2C coldSettings() { return coldSettings; }
+    public static boolean canManageColdArchive() { return ClientPlayNetworking.canSend(ColdArchiveConfigUpdateC2S.TYPE); }
+    public static boolean canSendColdControl() { return canManageColdArchive() && due(nextColdControl); }
+    public static boolean updateColdConfig(ColdArchiveConfigUpdateC2S update) {
+        if (!canSendColdControl()) return false;
+        nextColdControl = System.nanoTime() + SETTINGS_COOLDOWN_NS;
+        ClientPlayNetworking.send(update);
+        return true;
+    }
+    public static boolean sendColdAction(int action) {
+        if (!ClientPlayNetworking.canSend(ColdArchiveActionC2S.TYPE) || !due(nextColdControl)) return false;
+        nextColdControl = System.nanoTime() + SETTINGS_COOLDOWN_NS;
+        ClientPlayNetworking.send(new ColdArchiveActionC2S(action));
+        return true;
+    }
     public static boolean canSetVoiceRecording() { return ClientPlayNetworking.canSend(SetVoiceRecording.TYPE); }
     public static boolean canRequestVoiceRecording() { return canSetVoiceRecording() && due(nextRecording); }
     public static boolean setVoiceRecording(boolean enabled) {

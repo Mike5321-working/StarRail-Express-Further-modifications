@@ -145,15 +145,194 @@ public final class ReplayArchivePackets {
         @Override public Type<Voice> type() { return TYPE; }
     }
 
+    public static final int ACTION_COLD_REFRESH = 0;
+    public static final int ACTION_COLD_GRANT_MANUAL_PASS = 1;
+    public static final int ACTION_COLD_REVOKE_MANUAL_PASS = 2;
+
+    public static final int PASSWORD_KEEP = 0;
+    public static final int PASSWORD_SET = 1;
+    public static final int PASSWORD_CLEAR = 2;
+
+    public record ColdArchiveStatusS2C(
+            long coldUsed,
+            long coldLimit,
+            int coldRoundCount,
+            boolean transferEnabled,
+            boolean passwordConfigured,
+            boolean multiplexMinecraftPort,
+            int standalonePort,
+            int effectivePort,
+            boolean standaloneListening,
+            boolean scheduleEnabled,
+            int windowStartMinute,
+            int windowEndMinute,
+            String zoneId,
+            int maxOnlinePlayers,
+            boolean pauseDuringActiveMatch,
+            boolean abortOnPlayerJoin,
+            int compressionLevel,
+            int maxBatchMiB,
+            int bandwidthLimitMiBps,
+            boolean autoDeleteAfterTransfer,
+            int gateStateCode,
+            int manualPassRemainingSec,
+            long lastTransferEpochMs,
+            long totalTransferredRounds,
+            long totalTransferredBytes,
+            String lastError,
+            boolean editable,
+            boolean ok
+    ) implements CustomPacketPayload {
+        public static final Type<ColdArchiveStatusS2C> TYPE = new Type<>(HabiTrainCore.id("replay_cold_status"));
+        private static final StreamCodec<FriendlyByteBuf, ColdArchiveStatusS2C> CODEC = StreamCodec.ofMember(
+                (p, b) -> {
+                    b.writeLong(p.coldUsed);
+                    b.writeLong(p.coldLimit);
+                    b.writeVarInt(p.coldRoundCount);
+                    b.writeBoolean(p.transferEnabled);
+                    b.writeBoolean(p.passwordConfigured);
+                    b.writeBoolean(p.multiplexMinecraftPort);
+                    b.writeVarInt(p.standalonePort);
+                    b.writeVarInt(p.effectivePort);
+                    b.writeBoolean(p.standaloneListening);
+                    b.writeBoolean(p.scheduleEnabled);
+                    b.writeVarInt(p.windowStartMinute);
+                    b.writeVarInt(p.windowEndMinute);
+                    b.writeUtf(p.zoneId == null ? "" : p.zoneId, 64);
+                    b.writeVarInt(p.maxOnlinePlayers);
+                    b.writeBoolean(p.pauseDuringActiveMatch);
+                    b.writeBoolean(p.abortOnPlayerJoin);
+                    b.writeByte(p.compressionLevel);
+                    b.writeVarInt(p.maxBatchMiB);
+                    b.writeVarInt(p.bandwidthLimitMiBps);
+                    b.writeBoolean(p.autoDeleteAfterTransfer);
+                    b.writeByte(p.gateStateCode);
+                    b.writeVarInt(p.manualPassRemainingSec);
+                    b.writeLong(p.lastTransferEpochMs);
+                    b.writeLong(p.totalTransferredRounds);
+                    b.writeLong(p.totalTransferredBytes);
+                    b.writeUtf(p.lastError == null ? "" : p.lastError, 256);
+                    b.writeBoolean(p.editable);
+                    b.writeBoolean(p.ok);
+                },
+                b -> new ColdArchiveStatusS2C(
+                        b.readLong(),
+                        b.readLong(),
+                        b.readVarInt(),
+                        b.readBoolean(),
+                        b.readBoolean(),
+                        b.readBoolean(),
+                        b.readVarInt(),
+                        b.readVarInt(),
+                        b.readBoolean(),
+                        b.readBoolean(),
+                        b.readVarInt(),
+                        b.readVarInt(),
+                        b.readUtf(64),
+                        b.readVarInt(),
+                        b.readBoolean(),
+                        b.readBoolean(),
+                        b.readUnsignedByte(),
+                        b.readVarInt(),
+                        b.readVarInt(),
+                        b.readBoolean(),
+                        b.readUnsignedByte(),
+                        b.readVarInt(),
+                        b.readLong(),
+                        b.readLong(),
+                        b.readLong(),
+                        b.readUtf(256),
+                        b.readBoolean(),
+                        b.readBoolean()
+                ));
+
+        @Override public Type<ColdArchiveStatusS2C> type() { return TYPE; }
+    }
+
+    public record ColdArchiveConfigUpdateC2S(
+            long coldLimit,
+            boolean transferEnabled,
+            boolean multiplexMinecraftPort,
+            int standalonePort,
+            boolean scheduleEnabled,
+            int windowStartMinute,
+            int windowEndMinute,
+            String zoneId,
+            int maxOnlinePlayers,
+            boolean pauseDuringActiveMatch,
+            boolean abortOnPlayerJoin,
+            int compressionLevel,
+            int maxBatchMiB,
+            int bandwidthLimitMiBps,
+            boolean autoDeleteAfterTransfer,
+            int passwordAction,
+            String newPassword
+    ) implements CustomPacketPayload {
+        public static final Type<ColdArchiveConfigUpdateC2S> TYPE = new Type<>(HabiTrainCore.id("replay_cold_config_update"));
+        private static final StreamCodec<FriendlyByteBuf, ColdArchiveConfigUpdateC2S> CODEC = StreamCodec.ofMember(
+                (p, b) -> {
+                    b.writeLong(p.coldLimit);
+                    b.writeBoolean(p.transferEnabled);
+                    b.writeBoolean(p.multiplexMinecraftPort);
+                    b.writeVarInt(p.standalonePort);
+                    b.writeBoolean(p.scheduleEnabled);
+                    b.writeVarInt(p.windowStartMinute);
+                    b.writeVarInt(p.windowEndMinute);
+                    b.writeUtf(p.zoneId == null ? "" : p.zoneId, 64);
+                    b.writeVarInt(p.maxOnlinePlayers);
+                    b.writeBoolean(p.pauseDuringActiveMatch);
+                    b.writeBoolean(p.abortOnPlayerJoin);
+                    b.writeByte(p.compressionLevel);
+                    b.writeVarInt(p.maxBatchMiB);
+                    b.writeVarInt(p.bandwidthLimitMiBps);
+                    b.writeBoolean(p.autoDeleteAfterTransfer);
+                    b.writeByte(p.passwordAction);
+                    b.writeUtf(p.passwordAction == PASSWORD_SET && p.newPassword != null ? p.newPassword : "", 128);
+                },
+                b -> new ColdArchiveConfigUpdateC2S(
+                        b.readLong(),
+                        b.readBoolean(),
+                        b.readBoolean(),
+                        b.readVarInt(),
+                        b.readBoolean(),
+                        b.readVarInt(),
+                        b.readVarInt(),
+                        b.readUtf(64),
+                        b.readVarInt(),
+                        b.readBoolean(),
+                        b.readBoolean(),
+                        b.readUnsignedByte(),
+                        b.readVarInt(),
+                        b.readVarInt(),
+                        b.readBoolean(),
+                        b.readUnsignedByte(),
+                        b.readUtf(128)
+                ));
+
+        @Override public Type<ColdArchiveConfigUpdateC2S> type() { return TYPE; }
+    }
+
+    public record ColdArchiveActionC2S(int action) implements CustomPacketPayload {
+        public static final Type<ColdArchiveActionC2S> TYPE = new Type<>(HabiTrainCore.id("replay_cold_action"));
+        private static final StreamCodec<FriendlyByteBuf, ColdArchiveActionC2S> CODEC = StreamCodec.ofMember(
+                (p, b) -> b.writeByte(p.action),
+                b -> new ColdArchiveActionC2S(b.readUnsignedByte()));
+
+        @Override public Type<ColdArchiveActionC2S> type() { return TYPE; }
+    }
+
     public static void register() {
         PayloadTypeRegistry.playC2S().register(Request.TYPE, Request.CODEC);
         PayloadTypeRegistry.playC2S().register(SetVoiceRecording.TYPE, SetVoiceRecording.CODEC);
         PayloadTypeRegistry.playC2S().register(CheckedLimit.TYPE, CheckedLimit.CODEC);
+        PayloadTypeRegistry.playC2S().register(ColdArchiveConfigUpdateC2S.TYPE, ColdArchiveConfigUpdateC2S.CODEC);
+        PayloadTypeRegistry.playC2S().register(ColdArchiveActionC2S.TYPE, ColdArchiveActionC2S.CODEC);
         PayloadTypeRegistry.playS2C().register(Reply.TYPE, Reply.CODEC);
         PayloadTypeRegistry.playS2C().register(Summary.TYPE, Summary.CODEC);
         PayloadTypeRegistry.playS2C().register(Section.TYPE, Section.CODEC);
         PayloadTypeRegistry.playS2C().register(Voice.TYPE, Voice.CODEC);
         PayloadTypeRegistry.playS2C().register(Settings.TYPE, Settings.CODEC);
         PayloadTypeRegistry.playS2C().register(VoiceRecordingSettings.TYPE, VoiceRecordingSettings.CODEC);
+        PayloadTypeRegistry.playS2C().register(ColdArchiveStatusS2C.TYPE, ColdArchiveStatusS2C.CODEC);
     }
 }

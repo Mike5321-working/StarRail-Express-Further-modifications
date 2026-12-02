@@ -1,7 +1,10 @@
 package com.habitrain.core.game.sre.replay;
 
+import com.habitrain.core.api.match.MatchStateApi;
 import com.habitrain.core.api.match.replay.LastMatchReplay;
 import com.habitrain.core.config.MenuGateService;
+import com.habitrain.core.game.sre.replay.cold.ReplayColdTarPackager;
+import com.habitrain.core.game.sre.replay.cold.ReplayColdTransferServer;
 import com.habitrain.core.network.replay.ReplayArchiveData;
 import com.habitrain.core.network.replay.ReplayArchivePackets;
 import com.habitrain.core.network.replay.ReplayPackets;
@@ -77,6 +80,7 @@ public final class ReplayArchiveService {
             State s = state;
             if (s != null && s.server == server) {
                 state = null;
+                s.coldTransfer.shutdown();
                 s.io.shutdown();
                 try {
                     if (!s.io.awaitTermination(8, TimeUnit.SECONDS)) LOG.warn("Replay archive writes still draining");
@@ -104,6 +108,7 @@ public final class ReplayArchiveService {
                 s.lastExport.remove(id);
                 s.lastVisual.remove(id);
                 s.lastRecording.remove(id);
+                s.lastColdControl.remove(id);
                 s.viewed.remove(id);
                 s.removeWaitingPlayer(id);
                 s.bandwidth.forget(id);
@@ -123,6 +128,12 @@ public final class ReplayArchiveService {
                 state.receive(ctx.player(), Request.settings(LIMIT, request.limit()), request.expected());
             }
         }));
+        ServerPlayNetworking.registerGlobalReceiver(ColdArchiveConfigUpdateC2S.TYPE, (request, ctx) -> ctx.server().execute(() -> {
+            if (state != null && state.server == ctx.server()) state.updateColdConfig(ctx.player(), request);
+        }));
+        ServerPlayNetworking.registerGlobalReceiver(ColdArchiveActionC2S.TYPE, (request, ctx) -> ctx.server().execute(() -> {
+            if (state != null && state.server == ctx.server()) state.handleColdAction(ctx.player(), request);
+        }));
         ServerPlayNetworking.registerGlobalReceiver(ReplayPackets.ShareSessionC2S.TYPE, (request, ctx) -> ctx.server().execute(() -> {
             if (state != null && state.server == ctx.server()) state.receiveShareSession(ctx.player(), request);
         }));
@@ -136,6 +147,68 @@ public final class ReplayArchiveService {
         }
     }
 
+    public static String describeColdStatusForCommand(MinecraftServer server) {
+        State s = state;
+        if (s == null || s.server != server) {
+            return "§c回放归档服务尚未初始化";
+        }
+        ReplayColdPolicy p = s.coldPolicy;
+        ReplayColdTransferServer.RuntimeTelemetry t = s.coldTransfer.telemetry();
+        String hotInfo = String.format(Locale.ROOT, "%.2f / %.2f GiB (%d 场)",
+                s.cachedHotUsed / (double) ReplayArchive.GIB,
+                s.cachedHotLimit / (double) ReplayArchive.GIB,
+                s.cachedHotRoundCount);
+        String coldInfo = String.format(Locale.ROOT, "%.2f / %.2f GiB (%d 场)",
+                s.cachedColdUsed / (double) ReplayArchive.GIB,
+                s.cachedColdLimit / (double) ReplayArchive.GIB,
+                s.cachedColdRoundCount);
+        String portDesc = p.multiplexMinecraftPort()
+                ? "复用 MC 端口 (" + t.effectivePort() + ")"
+                : "独立端口 (" + t.effectivePort() + (t.standaloneListening() ? " §a监听中" : " §c未监听") + "§7)";
+        String winDesc = p.scheduleEnabled()
+                ? ReplayColdPolicy.formatMinuteOfDay(p.windowStartMinute()) + "-" + ReplayColdPolicy.formatMinuteOfDay(p.windowEndMinute())
+                        + " (" + p.resolvedZone().getId() + ")"
+                : "不限时间";
+        return "§6=== 回放冷热分层归档状态 ===\n"
+                + "§7热数据: §f" + hotInfo + "\n"
+                + "§7冷数据: §b" + coldInfo + "\n"
+                + "§7远端传输: " + (p.transferEnabled() ? "§a已启用" : "§c未启用")
+                + " §7| 密码: " + (p.hasPassword() ? "§a已设置" : "§c未设置") + "\n"
+                + "§7端口模式: §f" + portDesc + "\n"
+                + "§7传输窗口: §f" + winDesc + " §7| 最大在线人数: §f" + p.maxOnlinePlayers()
+                + " §7| 对局暂停: " + (p.pauseDuringActiveMatch() ? "§a开" : "§7关") + "\n"
+                + "§7当前门控: §e" + t.gateState().name()
+                + (t.manualPassRemainingSec() > 0 ? " §a(单次放行剩余 " + t.manualPassRemainingSec() + "s)" : "") + "\n"
+                + "§7累计归档: §f" + t.totalTransferredRounds() + " 场 ("
+                + String.format(Locale.ROOT, "%.2f MiB", t.totalTransferredBytes() / (double) ReplayColdPolicy.MIB) + ")"
+                + (t.lastError().isEmpty() ? "" : "\n§c最近错误: " + t.lastError());
+    }
+
+    public static CompletableFuture<Boolean> setColdPasswordFromCommand(MinecraftServer server, String password) {
+        State s = state;
+        if (s == null || s.server != server || password == null || password.isEmpty()
+                || password.length() > ReplayColdPolicy.MAX_PASSWORD_LENGTH) {
+            return CompletableFuture.completedFuture(false);
+        }
+        return s.applyColdPolicyFromCommand(policy -> policy.withNewPassword(password));
+    }
+
+    public static CompletableFuture<Boolean> setColdTransferEnabledFromCommand(MinecraftServer server, boolean enabled) {
+        State s = state;
+        if (s == null || s.server != server) {
+            return CompletableFuture.completedFuture(false);
+        }
+        return s.applyColdPolicyFromCommand(policy -> policy.withTransferEnabled(enabled));
+    }
+
+    public static boolean setColdManualPassFromCommand(MinecraftServer server, boolean grant) {
+        State s = state;
+        if (s == null || s.server != server) return false;
+        if (grant) s.coldTransfer.grantManualPass();
+        else s.coldTransfer.revokeManualPass();
+        return true;
+    }
+
     static boolean shouldRecordVoice(MinecraftServer server) {
         State active = state;
         return active != null && active.server == server && active.voicePolicyReady && active.recordVoice;
@@ -143,6 +216,14 @@ public final class ReplayArchiveService {
 
     static boolean canExportVoice(LastMatchReplay replay, UUID player, boolean admin) {
         return admin || replay.participants().stream().anyMatch(participant -> participant.id().equals(player));
+    }
+
+    /** Cancels any active preparing barrier when a shared board is explicitly ended to idle. */
+    static void cancelPreparing(SettlementSummaryBoard.Marker marker) {
+        State s = state;
+        if (s != null) {
+            s.cancelPreparing(marker);
+        }
     }
 
     /** Returns cached duration ticks for a recently viewed or shared archived round, or -1 if unknown. */
@@ -221,6 +302,7 @@ public final class ReplayArchiveService {
                     ReplayArchiveData.encode(data), map.patches(), voice, compressedVisuals)) {
                 throw new IOException("Replay does not fit the archive quota");
             }
+            s.refreshArchiveSnapshot(s.archive);
             return null;
         });
         write.whenComplete((ignored, failure) -> {
@@ -292,6 +374,7 @@ public final class ReplayArchiveService {
             final ArrayList<T> batch = new ArrayList<>();
             long readyAtNanos;
             long reservedBytes;
+            boolean privileged;
 
             Slot(long epoch) {
                 this.epoch = epoch;
@@ -304,6 +387,7 @@ public final class ReplayArchiveService {
                 packets = null;
                 next = null;
                 batch.clear();
+                privileged = false;
             }
         }
 
@@ -372,10 +456,14 @@ public final class ReplayArchiveService {
          * Returns {@code false} (dropping stale async results) if superseded, cancelled, or over byte budget.
          */
         boolean installIfCurrent(UUID player, long epoch, Iterator<T> packets) {
-            return installIfCurrent(player, epoch, packets, 0L);
+            return installIfCurrent(player, epoch, packets, 0L, false);
         }
 
         boolean installIfCurrent(UUID player, long epoch, Iterator<T> packets, long bytes) {
+            return installIfCurrent(player, epoch, packets, bytes, false);
+        }
+
+        boolean installIfCurrent(UUID player, long epoch, Iterator<T> packets, long bytes, boolean privileged) {
             Slot<T> slot = slots.get(player);
             if (slot == null || slot.epoch != epoch || slot.packets != null) {
                 if (packets instanceof ReleasableIterator releasable) releasable.release();
@@ -393,6 +481,7 @@ public final class ReplayArchiveService {
             }
             slot.packets = packets;
             slot.reservedBytes = clampedBytes;
+            slot.privileged = privileged;
             totalBytes += clampedBytes;
             return true;
         }
@@ -467,6 +556,19 @@ public final class ReplayArchiveService {
                    SceneBandwidthGovernor bandwidth,
                    long rateBytesPerSec,
                    BiConsumer<UUID, T> sender) {
+            drain(alive, defer, id -> true, byteEstimator, sectionPacket, bandwidth, rateBytesPerSec, sender, null);
+        }
+
+        void drain(Predicate<UUID> alive,
+                   Predicate<UUID> defer,
+                   Predicate<UUID> canDeliverPrivileged,
+                   ToIntFunction<T> byteEstimator,
+                   Predicate<T> sectionPacket,
+                   SceneBandwidthGovernor bandwidth,
+                   long rateBytesPerSec,
+                   BiConsumer<UUID, T> sender,
+                   @Nullable BiConsumer<UUID, @Nullable Request> onPrivilegeRevoked) {
+            List<Map.Entry<UUID, @Nullable Request>> revoked = null;
             var iterator = slots.entrySet().iterator();
             while (iterator.hasNext()) {
                 var entry = iterator.next();
@@ -478,6 +580,16 @@ public final class ReplayArchiveService {
                     continue;
                 }
                 if (slot.packets == null) continue;
+                if (slot.privileged && !canDeliverPrivileged.test(id)) {
+                    Request req = slot.request;
+                    releaseSlot(slot);
+                    iterator.remove();
+                    if (onPrivilegeRevoked != null) {
+                        if (revoked == null) revoked = new ArrayList<>();
+                        revoked.add(new AbstractMap.SimpleImmutableEntry<>(id, req));
+                    }
+                    continue;
+                }
                 if (defer.test(id)) continue;
                 if (slot.batch.isEmpty()) {
                     if (slot.next == null && !slot.packets.hasNext()) {
@@ -504,11 +616,26 @@ public final class ReplayArchiveService {
                     slot.readyAtNanos = bandwidth.reserve(id, bytes, rateBytesPerSec);
                 }
                 if (bandwidth.nowNanos() - slot.readyAtNanos < 0) continue;
+                if (slot.privileged && !canDeliverPrivileged.test(id)) {
+                    Request req = slot.request;
+                    releaseSlot(slot);
+                    iterator.remove();
+                    if (onPrivilegeRevoked != null) {
+                        if (revoked == null) revoked = new ArrayList<>();
+                        revoked.add(new AbstractMap.SimpleImmutableEntry<>(id, req));
+                    }
+                    continue;
+                }
                 for (T packet : slot.batch) sender.accept(id, packet);
                 slot.batch.clear();
                 if (slot.next == null && !slot.packets.hasNext()) {
                     releaseSlot(slot);
                     iterator.remove();
+                }
+            }
+            if (revoked != null && onPrivilegeRevoked != null) {
+                for (var item : revoked) {
+                    onPrivilegeRevoked.accept(item.getKey(), item.getValue());
                 }
             }
         }
@@ -783,11 +910,12 @@ public final class ReplayArchiveService {
                 server.execute(() -> { if (online(player)) visualLane.installIfCurrent(id,epoch,List.<CustomPacketPayload>of(result).iterator()); else visualLane.cancelIfCurrent(id,epoch); });
             }, () -> server.execute(() -> visualLane.cancelIfCurrent(id,epoch)));
         }
-        final Map<UUID, Long> lastExport = new HashMap<>(), lastRecording = new HashMap<>();
+        final Map<UUID, Long> lastExport = new HashMap<>(), lastRecording = new HashMap<>(), lastColdControl = new HashMap<>();
         final Map<UUID, LinkedHashSet<UUID>> viewed = new HashMap<>();
         final Set<UUID> archivingRounds = ConcurrentHashMap.newKeySet();
         final Map<UUID, Set<UUID>> waitingLookup = new HashMap<>();
         final SceneBandwidthGovernor bandwidth = new SceneBandwidthGovernor(System::nanoTime, GLOBAL);
+        final ReplayColdTransferServer coldTransfer;
         volatile ReplayArchive archive;
         ReplayArchiveOwnership ownership;
         volatile boolean lockBusy;
@@ -796,14 +924,101 @@ public final class ReplayArchiveService {
         volatile int retryDelayTicks = 20;
         volatile boolean recordVoice;
         volatile boolean voicePolicyReady;
+        volatile ReplayColdPolicy coldPolicy;
+        volatile long cachedHotUsed, cachedHotLimit = ReplayArchive.DEFAULT_LIMIT;
+        volatile int cachedHotRoundCount;
+        volatile long cachedColdUsed, cachedColdLimit = ReplayColdPolicy.DEFAULT_COLD_LIMIT;
+        volatile int cachedColdRoundCount;
+        volatile int cachedOnlinePlayers;
+        volatile boolean cachedMatchActive;
 
         State(MinecraftServer server) {
             this.server = server;
             root = server.getWorldPath(LevelResource.ROOT).resolve("habitrain").resolve("replay-archive");
             recordVoice = readVoicePolicy(root);
+            coldPolicy = ReplayColdPolicy.load(root);
+            cachedColdLimit = coldPolicy.coldLimitBytes();
             voicePolicyReady = true;
             io = new ReplayArchiveQueue(32, WRITE_BUDGET_BYTES, this::releaseOwnership);
+            coldTransfer = new ReplayColdTransferServer(new ColdBackend());
+            ReplayColdTransferServer.installActive(coldTransfer, server);
+            coldTransfer.reconcileListener();
             openArchive();
+        }
+
+        void refreshArchiveSnapshot(@Nullable ReplayArchive a) {
+            if (a == null) return;
+            cachedHotUsed = a.used();
+            cachedHotLimit = a.limit();
+            cachedHotRoundCount = a.roundCount();
+            cachedColdUsed = a.coldUsed();
+            cachedColdLimit = a.coldLimit();
+            cachedColdRoundCount = a.coldRoundCount();
+            coldPolicy = a.coldPolicy();
+        }
+
+        CompletableFuture<Boolean> applyColdPolicyFromCommand(java.util.function.UnaryOperator<ReplayColdPolicy> mutator) {
+            return io.submitMaintenance(() -> {
+                if (archive == null) tryOpenArchiveOnIoThread();
+                if (archive == null) return false;
+                ReplayColdPolicy next = mutator.apply(archive.coldPolicy()).sanitized();
+                archive.setColdPolicy(next);
+                refreshArchiveSnapshot(archive);
+                coldTransfer.reconcileListener();
+                return true;
+            }).exceptionally(err -> {
+                LOG.warn("Failed to apply cold replay policy from command", err);
+                return false;
+            });
+        }
+
+        private final class ColdBackend implements ReplayColdTransferServer.Backend {
+            @Override public ReplayColdPolicy policy() { return coldPolicy; }
+            @Override public int onlinePlayerCount() { return cachedOnlinePlayers; }
+            @Override public boolean isMatchActive() { return cachedMatchActive; }
+            @Override public int minecraftPort() { return Math.max(0, server.getPort()); }
+            @Override public ReplayColdTransferServer.ColdStats coldStats() {
+                return new ReplayColdTransferServer.ColdStats(cachedColdUsed, cachedColdLimit, cachedColdRoundCount);
+            }
+            @Override public Path stagingDir() { return root.resolve("cold").resolve("staging"); }
+            @Override public String serverVersion() { return "habitrain_core"; }
+
+            @Override
+            public CompletableFuture<ReplayColdTransferServer.SelectedBatch> selectColdBatch(long maxBatchBytes, java.time.ZoneId zone) {
+                return io.submitMaintenance(() -> {
+                    if (archive == null) tryOpenArchiveOnIoThread();
+                    if (archive == null) return null;
+                    ReplayArchive.ColdBatchSelection sel = archive.selectColdBatch(maxBatchBytes, zone);
+                    refreshArchiveSnapshot(archive);
+                    if (sel == null) return null;
+                    List<ReplayColdTarPackager.RoundInput> inputs = sel.rounds().stream()
+                            .map(r -> new ReplayColdTarPackager.RoundInput(
+                                    r.id(), r.when(), r.mapHash(), r.roundFile(), r.voiceFile(), r.roundBytes(), r.voiceBytes()))
+                            .toList();
+                    return new ReplayColdTransferServer.SelectedBatch(sel.batchDate(), inputs, sel.mapFiles(), sel.rawBytes());
+                });
+            }
+
+            @Override
+            public CompletableFuture<Integer> deleteColdRounds(Collection<UUID> ids) {
+                return io.submitMaintenance(() -> {
+                    if (archive == null) return 0;
+                    int deleted = archive.deleteColdRounds(ids);
+                    refreshArchiveSnapshot(archive);
+                    return deleted;
+                });
+            }
+
+            @Override
+            public CompletableFuture<Void> unpinColdRounds(Collection<UUID> ids) {
+                return io.submitMaintenance(() -> {
+                    if (archive != null) {
+                        archive.unpinColdRounds(ids);
+                        refreshArchiveSnapshot(archive);
+                    }
+                    return null;
+                });
+            }
         }
 
         void rememberDuration(UUID roundId, int durationTicks) {
@@ -894,10 +1109,12 @@ public final class ReplayArchiveService {
                 boolean openedRecordVoice = opened.recordVoice();
                 archive = opened;
                 recordVoice = openedRecordVoice;
+                refreshArchiveSnapshot(opened);
+                coldTransfer.reconcileListener();
                 lockBusy = false;
                 retryDelayTicks = 20;
-                LOG.debug("Opened replay archive at {} (rounds={}, quarantined={})",
-                        root, opened.roundCount(), opened.quarantinedCount());
+                LOG.debug("Opened replay archive at {} (hotRounds={}, coldRounds={}, quarantined={})",
+                        root, opened.roundCount(), opened.coldRoundCount(), opened.quarantinedCount());
                 hydrateLatestFromArchive(opened);
                 server.execute(this::retryAllWaitingAfterOpen);
             } catch (Exception failure) {
@@ -1048,6 +1265,15 @@ public final class ReplayArchiveService {
                         return;
                     }
                     boolean wasCurrent = lane.isCurrent(id, epoch);
+                    if (isVoice && isAdmin && !admin(p)) {
+                        if (fetched.stream().packets() instanceof ReleasableIterator releasable) releasable.release();
+                        if (lane.cancelIfCurrent(id, epoch)) {
+                            if (!lane.startOrQueue(id, r, nextEpoch -> startRead(p, r, lane, nextEpoch, false))) {
+                                ServerPlayNetworking.send(p, new Reply(r.round(), TRANSFER_BUSY));
+                            }
+                        }
+                        return;
+                    }
                     if (fetched.registerWaiting() && wasCurrent) {
                         if (isRoundInFlight(r.round()) || isArchiveOpening()) {
                             registerWaitingLookup(r.round(), id);
@@ -1059,7 +1285,8 @@ public final class ReplayArchiveService {
                             return;
                         }
                     }
-                    if (!lane.installIfCurrent(id, epoch, fetched.stream().packets(), fetched.stream().estimatedBytes())
+                    if (!lane.installIfCurrent(id, epoch, fetched.stream().packets(), fetched.stream().estimatedBytes(),
+                            isVoice && isAdmin)
                             && wasCurrent && isVoice) {
                         ServerPlayNetworking.send(p, new Reply(r.round(), TRANSFER_BUSY));
                     }
@@ -1237,7 +1464,12 @@ public final class ReplayArchiveService {
                     if (r.action() == LIMIT) {
                         ok = ok && editable && ReplayArchive.validLimit(r.limit())
                                 && (expectedLimit == 0 || archive.limit() == expectedLimit);
-                        if (ok) archive.setLimit(r.limit());
+                        if (ok) {
+                            archive.setLimit(r.limit());
+                            refreshArchiveSnapshot(archive);
+                        }
+                    } else if (archive != null) {
+                        refreshArchiveSnapshot(archive);
                     }
                 } catch (Exception failed) {
                     ok = false;
@@ -1251,15 +1483,154 @@ public final class ReplayArchiveService {
                         archive == null ? 0 : archive.roundCount(),
                         archive == null ? 0 : archive.quarantinedCount(),
                         archive == null ? 0L : archive.quarantinedBytes());
+                ColdArchiveStatusS2C coldInfo = buildColdStatusPacket(editable, ok);
                 server.execute(() -> {
                     if (!online(p)) return;
                     ServerPlayNetworking.send(p, info);
                     if (r.action() == STATS) sendRecordingSettings(p, editable, info.ok());
+                    sendColdStatus(p, coldInfo);
                 });
             }, () -> {
                 ServerPlayNetworking.send(p, new Settings(0, ReplayArchive.DEFAULT_LIMIT, "", editable, false, 0, 0, 0L));
                 if (r.action() == STATS) sendRecordingSettings(p, editable, false);
+                sendColdStatus(p, buildColdStatusPacket(editable, false));
             });
+        }
+
+        ColdArchiveStatusS2C buildColdStatusPacket(boolean editable, boolean ok) {
+            ReplayColdPolicy p = coldPolicy;
+            ReplayColdTransferServer.RuntimeTelemetry t = coldTransfer.telemetry();
+            return new ColdArchiveStatusS2C(
+                    cachedColdUsed,
+                    cachedColdLimit,
+                    cachedColdRoundCount,
+                    p.transferEnabled(),
+                    p.hasPassword(),
+                    p.multiplexMinecraftPort(),
+                    p.standalonePort(),
+                    t.effectivePort(),
+                    t.standaloneListening(),
+                    p.scheduleEnabled(),
+                    p.windowStartMinute(),
+                    p.windowEndMinute(),
+                    p.zoneId(),
+                    p.maxOnlinePlayers(),
+                    p.pauseDuringActiveMatch(),
+                    p.abortOnPlayerJoin(),
+                    p.compressionLevel(),
+                    p.maxBatchMiB(),
+                    p.bandwidthLimitMiBps(),
+                    p.autoDeleteAfterTransfer(),
+                    t.gateState().wireId,
+                    t.manualPassRemainingSec(),
+                    t.lastTransferEpochMs(),
+                    t.totalTransferredRounds(),
+                    t.totalTransferredBytes(),
+                    t.lastError(),
+                    editable,
+                    ok
+            );
+        }
+
+        void sendColdStatus(ServerPlayer p, ColdArchiveStatusS2C packet) {
+            if (ServerPlayNetworking.canSend(p, ColdArchiveStatusS2C.TYPE)) {
+                ServerPlayNetworking.send(p, packet);
+            }
+        }
+
+        void updateColdConfig(ServerPlayer p, ColdArchiveConfigUpdateC2S req) {
+            if (!ServerPlayNetworking.canSend(p, ColdArchiveStatusS2C.TYPE)
+                    || !allowControl(p, lastColdControl)) return;
+            boolean editable = editable(p);
+            if (!editable) {
+                sendColdStatus(p, buildColdStatusPacket(false, false));
+                return;
+            }
+            boolean validInput = ReplayColdPolicy.validColdLimit(req.coldLimit())
+                    && req.standalonePort() >= ReplayColdPolicy.MIN_PORT
+                    && req.standalonePort() <= ReplayColdPolicy.MAX_PORT
+                    && req.windowStartMinute() >= 0 && req.windowStartMinute() < 1440
+                    && req.windowEndMinute() >= 0 && req.windowEndMinute() < 1440
+                    && ReplayColdPolicy.isValidZoneId(req.zoneId())
+                    && req.maxOnlinePlayers() >= 0 && req.maxOnlinePlayers() <= ReplayColdPolicy.MAX_ONLINE_PLAYERS_CAP
+                    && req.maxBatchMiB() >= ReplayColdPolicy.MIN_BATCH_MIB && req.maxBatchMiB() <= ReplayColdPolicy.MAX_BATCH_MIB
+                    && req.bandwidthLimitMiBps() >= 0 && req.bandwidthLimitMiBps() <= ReplayColdPolicy.MAX_BANDWIDTH_MIBPS
+                    && (req.passwordAction() == PASSWORD_KEEP
+                        || req.passwordAction() == PASSWORD_CLEAR
+                        || (req.passwordAction() == PASSWORD_SET && req.newPassword() != null
+                            && !req.newPassword().isEmpty()
+                            && req.newPassword().length() <= ReplayColdPolicy.MAX_PASSWORD_LENGTH));
+            if (!validInput) {
+                sendColdStatus(p, buildColdStatusPacket(editable, false));
+                return;
+            }
+            submit(() -> {
+                boolean ok = archive != null;
+                try {
+                    if (ok) {
+                        ReplayColdPolicy current = archive.coldPolicy();
+                        ReplayColdPolicy next = new ReplayColdPolicy(
+                                req.coldLimit(),
+                                req.transferEnabled(),
+                                req.multiplexMinecraftPort(),
+                                req.standalonePort(),
+                                req.scheduleEnabled(),
+                                req.windowStartMinute(),
+                                req.windowEndMinute(),
+                                ReplayColdPolicy.normalizeZoneId(req.zoneId()),
+                                req.maxOnlinePlayers(),
+                                req.pauseDuringActiveMatch(),
+                                req.abortOnPlayerJoin(),
+                                ReplayColdPolicy.normalizeCompressionLevel(req.compressionLevel()),
+                                req.maxBatchMiB(),
+                                req.bandwidthLimitMiBps(),
+                                req.autoDeleteAfterTransfer(),
+                                current.passwordSaltBase64(),
+                                current.passwordIterations(),
+                                current.storedKeyBase64(),
+                                current.serverKeyBase64()
+                        );
+                        if (req.passwordAction() == PASSWORD_SET) {
+                            next = next.withNewPassword(req.newPassword());
+                        } else if (req.passwordAction() == PASSWORD_CLEAR) {
+                            next = next.withoutPassword();
+                        }
+                        archive.setColdPolicy(next);
+                        refreshArchiveSnapshot(archive);
+                        coldTransfer.reconcileListener();
+                    }
+                } catch (Exception failed) {
+                    ok = false;
+                    LOG.warn("Could not update cold replay archive policy", failed);
+                }
+                ColdArchiveStatusS2C status = buildColdStatusPacket(editable, ok);
+                server.execute(() -> {
+                    if (online(p)) sendColdStatus(p, status);
+                });
+            }, () -> sendColdStatus(p, buildColdStatusPacket(editable, false)));
+        }
+
+        void handleColdAction(ServerPlayer p, ColdArchiveActionC2S req) {
+            if (!ServerPlayNetworking.canSend(p, ColdArchiveStatusS2C.TYPE)
+                    || !allowControl(p, lastColdControl)) return;
+            boolean editable = editable(p);
+            if (req.action() == ACTION_COLD_REFRESH) {
+                sendColdStatus(p, buildColdStatusPacket(editable, archive != null));
+                return;
+            }
+            if (!editable) {
+                sendColdStatus(p, buildColdStatusPacket(false, false));
+                return;
+            }
+            if (req.action() == ACTION_COLD_GRANT_MANUAL_PASS) {
+                coldTransfer.grantManualPass();
+                sendColdStatus(p, buildColdStatusPacket(editable, true));
+            } else if (req.action() == ACTION_COLD_REVOKE_MANUAL_PASS) {
+                coldTransfer.revokeManualPass();
+                sendColdStatus(p, buildColdStatusPacket(editable, true));
+            } else {
+                sendColdStatus(p, buildColdStatusPacket(editable, false));
+            }
         }
 
         static SettlementSummaryBoard.Marker board(ServerPlayer p, BlockPos pos, ServerLevel level) {
@@ -1308,7 +1679,26 @@ public final class ReplayArchiveService {
                     p.distanceToSqr(pos.getX() + .5, pos.getY() + .5, pos.getZ() + .5) <= 48 * 48;
         }
 
+        void cancelPreparing(SettlementSummaryBoard.Marker marker) {
+            if (marker == null) return;
+            Preparing removed = preparing.remove(marker);
+            if (removed != null) {
+                activeSharedBoards.remove(marker.getBlockPos());
+            }
+        }
+
         void tick() {
+            cachedOnlinePlayers = server.getPlayerList().getPlayerCount();
+            if (server.getTickCount() % 10 == 0) {
+                boolean active = false;
+                for (ServerLevel lvl : server.getAllLevels()) {
+                    if (MatchStateApi.hasLeftLobby(lvl)) {
+                        active = true;
+                        break;
+                    }
+                }
+                cachedMatchActive = active;
+            }
             if (archive == null && !openPending && !io.isShutdown() && server.getTickCount() >= nextOpenTick) openArchive();
             var shares = preparing.values().iterator();
             while (shares.hasNext()) {
@@ -1349,6 +1739,10 @@ public final class ReplayArchiveService {
                     // Let ready summary/section packets go ahead of large voice streams for the same player
                     // without ever cancelling or starving the voice lane.
                     id -> isVoiceLane && summaryLane.hasReady(id),
+                    id -> {
+                        ServerPlayer player = server.getPlayerList().getPlayer(id);
+                        return player != null && admin(player);
+                    },
                     State::estimateBytes,
                     payload -> payload instanceof Section,
                     bandwidth,
@@ -1365,6 +1759,16 @@ public final class ReplayArchiveService {
                                 recent.addLast(round);
                                 if (recent.size() > 32) recent.removeFirst();
                             }
+                        }
+                    },
+                    (id, revokedRequest) -> {
+                        ServerPlayer player = server.getPlayerList().getPlayer(id);
+                        if (player == null || !online(player) || revokedRequest == null || revokedRequest.action() != VOICE) {
+                            return;
+                        }
+                        if (!lane.startOrQueue(id, revokedRequest,
+                                nextEpoch -> startRead(player, revokedRequest, lane, nextEpoch, false))) {
+                            ServerPlayNetworking.send(player, new Reply(revokedRequest.round(), TRANSFER_BUSY));
                         }
                     });
         }
